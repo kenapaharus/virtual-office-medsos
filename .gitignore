@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Next.js build output
+.next/
+out/
+build/
+
+# Python virtualenvs & caches
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+cloud-workers/latest_lab_test.json
+
+# Environment secrets (NEVER commit real keys)
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+
+# OS & editor
+.DS_Store
+Thumbs.db
+*.tsbuildinfo
+next-env.d.ts

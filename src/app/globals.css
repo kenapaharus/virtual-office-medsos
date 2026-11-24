@@ -1,0 +1,140 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: dark;
+  --bg-deep: #0b1120;
+  --bg-surface: #111a2e;
+  --bg-elevated: #17233d;
+  --text-primary: #f8fafc;
+  --text-muted: #94a3b8;
+  --ghibli-gold: #ffe45e;
+  --tiktok-cyan: #38bdf8;
+  --yt-red: #ef4444;
+  --fb-blue: #60a5fa;
+  --lab-violet: #a78bfa;
+}
+
+* {
+  -webkit-tap-highlight-color: transparent;
+}
+
+html,
+body {
+  background-color: #0b1120;
+  color: #f8fafc;
+  scroll-behavior: smooth;
+  overscroll-behavior-y: none;
+}
+
+/* Sleek Dark Scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: rgba(15, 23, 42, 0.7);
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.45);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.7);
+}
+
+/* Subtle Ghibli & HQ Animations */
+@keyframes floatSlow {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-3px);
+  }
+}
+
+@keyframes avatarWork {
+  0%,
+  100% {
+    transform: translateY(0px) rotate(0deg);
+  }
+  35% {
+    transform: translateY(-2px) rotate(-1.5deg);
+  }
+  70% {
+    transform: translateY(-1px) rotate(1.5deg);
+  }
+}
+
+@keyframes pulseLantern {
+  0%,
+  100% {
+    opacity: 0.55;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.9;
+    transform: scale(1.06);
+  }
+}
+
+@keyframes radarSweep {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes softPing {
+  0% {
+    transform: scale(0.95);
+    opacity: 0.75;
+  }
+  70% {
+    transform: scale(1.55);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.55);
+    opacity: 0;
+  }
+}
+
+.animate-float-slow {
+  animation: floatSlow 4.2s ease-in-out infinite;
+}
+
+.animate-avatar-work {
+  animation: avatarWork 2.4s ease-in-out infinite;
+  transform-origin: center bottom;
+}
+
+.animate-lantern {
+  animation: pulseLantern 3.6s ease-in-out infinite;
+}
+
+.animate-radar {
+  animation: radarSweep 9s linear infinite;
+  transform-origin: center;
+}
+
+.animate-soft-ping {
+  animation: softPing 2.2s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
+
+.floorplan-grid {
+  background-image:
+    radial-gradient(circle at 50% 0%, rgba(255, 228, 94, 0.07), transparent 55%),
+    linear-gradient(to right, rgba(148, 163, 184, 0.06) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.06) 1px, transparent 1px);
+  background-size: 100% 100%, 28px 28px, 28px 28px;
+}
+
+.pb-safe-nav {
+  padding-bottom: calc(5.25rem + env(safe-area-inset-bottom, 0px));
+}

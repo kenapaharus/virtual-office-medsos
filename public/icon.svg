@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <rect width="256" height="256" rx="56" fill="#0F172A"/>
+  <rect x="24" y="24" width="208" height="208" rx="40" fill="#1E293B" stroke="#FFE45E" stroke-width="8"/>
+  <circle cx="88" cy="102" r="22" fill="#FFE45E"/>
+  <circle cx="168" cy="102" r="22" fill="#38BDF8"/>
+  <path d="M56 176c0-20 24-34 72-34s72 14 72 34v18H56v-18z" fill="#E11D48"/>
+  <text x="128" y="218" text-anchor="middle" fill="#FFFFFF" font-family="sans-serif" font-weight="800" font-size="24">HQ MAHI</text>
+</svg>
