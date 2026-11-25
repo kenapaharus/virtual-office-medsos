@@ -1,11 +1,13 @@
-name: Daily Human Behavior Lab & Chief Standup
+name: Daily Human Behavior Lab & Chief Briefings
 
 on:
   schedule:
     # 05:30 WIB (UTC+7) — Morning Self-Evolving Human Behavior & Daily Trend Lab
     - cron: "30 22 * * *"
-    # 20:00 WIB (UTC+7) — Evening Chief Standup & 4-Agent Desk Reporting
-    - cron: "0 13 * * *"
+    # 07:00 WIB (UTC+7) — Chief Morning Team Briefing (07:00 WIB • Laporan Pagi Tim)
+    - cron: "0 0 * * *"
+    # 17:30 WIB (UTC+7) — Chief Afternoon Upload Evaluation (17:30 WIB • Laporan Sore & Evaluasi Upload)
+    - cron: "30 10 * * *"
   workflow_dispatch:
     inputs:
       task:
@@ -16,7 +18,8 @@ on:
         options:
           - both
           - morning_behavior_lab
-          - evening_chief_standup
+          - morning_chief_report
+          - afternoon_chief_report
           - test_live
 
 concurrency:
@@ -25,13 +28,13 @@ concurrency:
 
 jobs:
   run-virtual-office-brain:
-    name: Run Behavior Lab / Chief Standup (100% Free Cloud)
+    name: Run Behavior Lab / Chief Briefings (100% Free Cloud)
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
     env:
       NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
-      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL || secrets.NEXT_PUBLIC_SUPABASE_URL }}
       NEXT_PUBLIC_SUPABASE_ANON_KEY: ${{ secrets.NEXT_PUBLIC_SUPABASE_ANON_KEY }}
       SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -58,12 +61,19 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.task == 'test_live'
         run: python cloud-workers/behavior_trend_lab.py --test-live
 
-      - name: Run Chief Evening Standup & 4-Agent Desk Report (20:00 WIB)
+      - name: Run Chief Morning Team Report (07:00 WIB)
         if: >-
-          github.event.schedule == '0 13 * * *' ||
+          github.event.schedule == '0 0 * * *' ||
           (github.event_name == 'workflow_dispatch' &&
-           (inputs.task == 'evening_chief_standup' || inputs.task == 'both' || inputs.task == ''))
-        run: python cloud-workers/chief_daily_report.py
+           (inputs.task == 'morning_chief_report' || inputs.task == 'both' || inputs.task == ''))
+        run: python cloud-workers/chief_daily_report.py --slot morning
+
+      - name: Run Chief Afternoon Upload Evaluation Report (17:30 WIB)
+        if: >-
+          github.event.schedule == '30 10 * * *' ||
+          (github.event_name == 'workflow_dispatch' &&
+           (inputs.task == 'afternoon_chief_report' || inputs.task == 'both' || inputs.task == ''))
+        run: python cloud-workers/chief_daily_report.py --slot afternoon
 
       - name: Upload Latest Morning Lab Audit JSON
         if: always() && hashFiles('cloud-workers/latest_lab_test.json') != ''

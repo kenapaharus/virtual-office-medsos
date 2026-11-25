@@ -16,6 +16,7 @@ import Link from "next/link";
 import { flushSync } from "react-dom";
 import {
   Activity,
+  AlertTriangle,
   BarChart3,
   BookOpenCheck,
   Brain,
@@ -32,9 +33,9 @@ import {
   ExternalLink,
   Eye,
   FastForward,
-  FlaskConical,
   Heart,
   MessageCircle,
+  MessageSquareText,
   Moon,
   Move,
   Palette,
@@ -47,13 +48,15 @@ import {
   Tv,
   Users,
   Video,
+  Workflow,
   X,
 } from "lucide-react";
 
 import BehaviorLabPanel from "@/components/BehaviorLabPanel";
-import UploadQueueModal, {
-  type QueuePrefill,
-} from "@/components/UploadQueueModal";
+import ChiefWorkflowModal from "@/components/ChiefWorkflowModal";
+import CommentsReplyModal from "@/components/CommentsReplyModal";
+import { TelegramAutomationModal } from "@/components/TelegramAutomationModal";
+import UploadQueueModal from "@/components/UploadQueueModal";
 import {
   DEFAULT_LAPORAN,
   GAYA,
@@ -86,7 +89,7 @@ import type {
   AgentDesk,
   DashboardPayload,
   PlatformId,
-  TrendIdea,
+  ThemeScriptPackage,
   VideoPostSummary,
 } from "@/lib/types";
 import type {
@@ -270,8 +273,12 @@ export default function VirtualOfficePage() {
     "all" | "scheduled" | "published"
   >("all");
   const [isUploadOpen, setIsUploadOpen] = useState(false);
+  const [isCommentsOpen, setIsCommentsOpen] = useState(false);
+  const [isChiefOpen, setIsChiefOpen] = useState(false);
+  const [isTelegramOpen, setIsTelegramOpen] = useState(false);
   const [isSetupGuideOpen, setIsSetupGuideOpen] = useState(false);
-  const [queuePrefill, setQueuePrefill] = useState<QueuePrefill | null>(null);
+  const [selectedUploadPackage, setSelectedUploadPackage] =
+    useState<ThemeScriptPackage | null>(null);
   const [toastBanner, setToastBanner] = useState<{
     text: string;
     tone: "emerald" | "amber";
@@ -373,6 +380,8 @@ export default function VirtualOfficePage() {
       if (e.key !== "Escape") return;
       if (isSetupGuideOpen) setIsSetupGuideOpen(false);
       else if (isUploadOpen) setIsUploadOpen(false);
+      else if (isCommentsOpen) setIsCommentsOpen(false);
+      else if (isChiefOpen) setIsChiefOpen(false);
       else if (selectedAgentKey) setSelectedAgentKey(null);
       else if (activeDrawer) setActiveDrawer(null);
       else if (pilihBuka) setPilihBuka(false);
@@ -382,6 +391,8 @@ export default function VirtualOfficePage() {
   }, [
     isSetupGuideOpen,
     isUploadOpen,
+    isCommentsOpen,
+    isChiefOpen,
     selectedAgentKey,
     activeDrawer,
     pilihBuka,
@@ -647,21 +658,33 @@ export default function VirtualOfficePage() {
   );
 
   const isLiveConnected = dashboard.isLiveSupabase || isSupabaseConfigured;
+  const themePackages = dashboard.themePackages ?? [];
+  const commentsList = dashboard.comments ?? [];
+  const chiefBriefings = dashboard.chiefBriefings ?? [];
+  const pendingCommentsCount = commentsList.filter(
+    (c) => c.replyStatus === "pending_review"
+  ).length;
 
-  // Upload Queue Handlers
+  // Collaborative Agent Handlers
   const handleOpenUploadBlank = () => {
-    setQueuePrefill(null);
+    setSelectedUploadPackage(null);
     setIsUploadOpen(true);
   };
 
-  const handleCreateFromTrend = (trend: TrendIdea) => {
-    setQueuePrefill({
-      title: trend.trendTopic,
-      hookLine: trend.readyHook.toUpperCase(),
-      caption: `${trend.readyHook}\n\nAlur bahasan:\n${trend.outlineBeats.join("\n")}`,
-    });
+  const handleSendPackageToUpload = (pkg: ThemeScriptPackage) => {
     setActiveDrawer(null);
+    setSelectedUploadPackage(pkg);
     setIsUploadOpen(true);
+  };
+
+  const handlePackageCreated = (pkg: ThemeScriptPackage) => {
+    setDashboard((prev) => ({
+      ...prev,
+      themePackages: [
+        pkg,
+        ...(prev.themePackages ?? []).filter((item) => item.id !== pkg.id),
+      ],
+    }));
   };
 
   const handleVideoQueued = (
@@ -680,17 +703,25 @@ export default function VirtualOfficePage() {
       tone: mode === "cloud" ? "emerald" : "amber",
       text:
         mode === "cloud"
-          ? `Berhasil! "${newVideo.title}" masuk Supabase Cloud Queue & siap tayang otomatis via GitHub Actions.`
-          : `Simulasi Antrean Aktif: "${newVideo.title}" masuk jadwal tayang (Mode Demo — sambungkan Supabase untuk antrean Cloud permanen).`,
+          ? `Berhasil! "${newVideo.title}" + Paket 3 Algoritma masuk Supabase Cloud Queue & siap tayang otomatis.`
+          : `Simulasi Antrean Aktif: "${newVideo.title}" + 3 Metadata Algoritma masuk jadwal tayang (Mode Demo).`,
     });
   };
 
   const handleAgentPrimaryAction = (agentKey: string) => {
     setSelectedAgentKey(null);
-    if (agentKey === "behavior_lab") {
+    if (agentKey === "chief") {
+      setIsChiefOpen(true);
+    } else if (agentKey === "behavior_lab") {
       setActiveDrawer("lab");
     } else if (agentKey === "uploader") {
       handleOpenUploadBlank();
+    } else if (
+      agentKey === "tiktok" ||
+      agentKey === "youtube" ||
+      agentKey === "facebook"
+    ) {
+      setIsCommentsOpen(true);
     } else {
       setActiveDrawer("stats");
     }
@@ -730,32 +761,6 @@ export default function VirtualOfficePage() {
         />
 
         {g.tiltShift && <div className="ko-tilt" aria-hidden="true" />}
-
-        <div className="ko-layer">
-          {desks.map((d) => (
-            <Tag
-              key={d.desk.key}
-              d={d}
-              spot={spotKey === d.desk.key}
-              idle={
-                d.doing.activity === "siaga" ? idleAt(d.desk.key, t).spot : null
-              }
-              refFn={(el) => {
-                if (el) anchors.current.set(d.desk.key, el);
-                else anchors.current.delete(d.desk.key);
-              }}
-              onOpen={() => setSelectedAgentKey(d.desk.key)}
-            />
-          ))}
-          <span
-            className="ko-board-pin"
-            ref={(el) => {
-              boardAnchor.current = el;
-            }}
-          >
-            Mission Board
-          </span>
-        </div>
       </div>
 
       {/* 2. TOP HUD: LIVE BRAND STATUS + WIB CLOCK */}
@@ -1019,29 +1024,28 @@ export default function VirtualOfficePage() {
         </nav>
       )}
 
-      {/* 5. BOTTOM-CENTER TRANSLUCENT QUICK DOCK */}
+      {/* 5. BOTTOM-CENTER TRANSLUCENT QUICK DOCK (COMPACT & MOBILE-FRIENDLY) */}
       {!urlParams.rec && (
         <div
           role="toolbar"
-          aria-label="Menu Cepat Kantor 3 Medsos"
-          className="fixed bottom-[22px] left-1/2 z-[4] flex max-w-[calc(100vw-16px)] -translate-x-1/2 items-center gap-1.5 rounded-full border border-white/15 bg-[#120d24]/88 p-1.5 shadow-2xl backdrop-blur-xl sm:gap-2"
+          aria-label="Menu Cepat Kolaborasi 6 Agen"
+          className="fixed bottom-[22px] left-1/2 z-[4] flex max-w-[calc(100vw-12px)] -translate-x-1/2 items-center gap-1 overflow-x-auto rounded-full border border-white/15 bg-[#120d24]/90 p-1.5 shadow-2xl backdrop-blur-xl [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:gap-1.5"
         >
           <button
             type="button"
-            onClick={() =>
-              setActiveDrawer((prev) => (prev === "stats" ? null : "stats"))
-            }
-            className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[11px] font-extrabold whitespace-nowrap transition sm:px-3.5 sm:text-xs ${
-              activeDrawer === "stats"
-                ? "bg-sky-400 text-slate-950 shadow-md"
+            onClick={() => setIsChiefOpen((prev) => !prev)}
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[11px] font-extrabold whitespace-nowrap transition sm:px-3 sm:text-xs ${
+              isChiefOpen
+                ? "bg-amber-400 text-slate-950 shadow-md"
                 : "text-slate-100 hover:bg-white/10"
             }`}
           >
-            <BarChart3 className="h-3.5 w-3.5 shrink-0 text-sky-300" />
-            <span>Statistik 3 Medsos</span>
-            <span className="hidden rounded-full bg-sky-400/20 px-1.5 py-0.5 text-[10px] font-bold text-sky-200 sm:inline">
-              {formatCompact(dashboard.totals.views7d)}
-            </span>
+            <Workflow
+              className={`h-3.5 w-3.5 shrink-0 ${
+                isChiefOpen ? "text-slate-950" : "text-[#ffe45e]"
+              }`}
+            />
+            <span>Alur &amp; Chief</span>
           </button>
 
           <button
@@ -1049,26 +1053,99 @@ export default function VirtualOfficePage() {
             onClick={() =>
               setActiveDrawer((prev) => (prev === "lab" ? null : "lab"))
             }
-            className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[11px] font-extrabold whitespace-nowrap transition sm:px-3.5 sm:text-xs ${
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[11px] font-extrabold whitespace-nowrap transition sm:px-3 sm:text-xs ${
               activeDrawer === "lab"
                 ? "bg-violet-400 text-slate-950 shadow-md"
                 : "text-slate-100 hover:bg-white/10"
             }`}
           >
-            <FlaskConical className="h-3.5 w-3.5 shrink-0 text-violet-300" />
-            <span>Lab Behavior &amp; Tren</span>
-            <span className="hidden rounded-full bg-violet-400/20 px-1.5 py-0.5 text-[10px] font-bold text-violet-200 sm:inline">
-              {dashboard.trends.length}
+            <Brain
+              className={`h-3.5 w-3.5 shrink-0 ${
+                activeDrawer === "lab" ? "text-slate-950" : "text-violet-300"
+              }`}
+            />
+            <span>Tema &amp; Naskah</span>
+            {themePackages.length > 0 && (
+              <span className="hidden rounded-full bg-violet-400/20 px-1.5 py-0.5 text-[10px] font-bold text-violet-200 md:inline">
+                {themePackages.length}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setIsCommentsOpen((prev) => !prev)}
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[11px] font-extrabold whitespace-nowrap transition sm:px-3 sm:text-xs ${
+              isCommentsOpen
+                ? "bg-emerald-400 text-slate-950 shadow-md"
+                : "text-slate-100 hover:bg-white/10"
+            }`}
+          >
+            <MessageSquareText
+              className={`h-3.5 w-3.5 shrink-0 ${
+                isCommentsOpen ? "text-slate-950" : "text-emerald-300"
+              }`}
+            />
+            <span>Balas Komen</span>
+            {pendingCommentsCount > 0 && (
+              <span
+                className={`rounded-full px-1.5 py-0.5 text-[10px] font-black ${
+                  isCommentsOpen
+                    ? "bg-slate-950/20 text-slate-950"
+                    : "bg-emerald-500/25 text-emerald-200"
+                }`}
+              >
+                {pendingCommentsCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setActiveDrawer((prev) => (prev === "stats" ? null : "stats"))
+            }
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[11px] font-extrabold whitespace-nowrap transition sm:px-3 sm:text-xs ${
+              activeDrawer === "stats"
+                ? "bg-sky-400 text-slate-950 shadow-md"
+                : "text-slate-100 hover:bg-white/10"
+            }`}
+          >
+            <BarChart3
+              className={`h-3.5 w-3.5 shrink-0 ${
+                activeDrawer === "stats" ? "text-slate-950" : "text-sky-300"
+              }`}
+            />
+            <span>Statistik</span>
+            <span className="hidden rounded-full bg-sky-400/20 px-1.5 py-0.5 text-[10px] font-bold text-sky-200 lg:inline">
+              {formatCompact(dashboard.totals.views7d)}
             </span>
           </button>
 
           <button
             type="button"
+            onClick={() => setIsTelegramOpen(true)}
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[11px] font-extrabold whitespace-nowrap transition sm:px-3 sm:text-xs ${
+              isTelegramOpen
+                ? "bg-sky-400 text-slate-950 shadow-md"
+                : "text-slate-100 hover:bg-white/10"
+            }`}
+          >
+            <MessageCircle
+              className={`h-3.5 w-3.5 shrink-0 ${
+                isTelegramOpen ? "text-slate-950" : "text-sky-300"
+              }`}
+            />
+            <span>Telegram HP</span>
+          </button>
+
+          <button
+            type="button"
             onClick={handleOpenUploadBlank}
-            className="inline-flex items-center gap-1.5 rounded-full bg-[#ffe45e] px-3 py-1.5 text-[11px] font-extrabold whitespace-nowrap text-slate-950 shadow-md transition hover:bg-amber-300 sm:px-3.5 sm:text-xs"
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[#ffe45e] px-2.5 py-1.5 text-[11px] font-extrabold whitespace-nowrap text-slate-950 shadow-md transition hover:bg-amber-300 sm:px-3.5 sm:text-xs"
           >
             <CloudUpload className="h-3.5 w-3.5 shrink-0" />
-            <span>Jadwal Upload Cloud</span>
+            <span>Upload 3 Medsos</span>
             <span className="rounded-full bg-slate-950/15 px-1.5 py-0.5 text-[10px] font-black">
               {dashboard.totals.queuedVideos}
             </span>
@@ -1130,6 +1207,10 @@ export default function VirtualOfficePage() {
           onOpenPrimaryDrawer={() =>
             handleAgentPrimaryAction(selectedDesk.desk.key)
           }
+          onOpenStats={() => {
+            setSelectedAgentKey(null);
+            setActiveDrawer("stats");
+          }}
           onOpenSchedule={handleOpenUploadBlank}
         />
       )}
@@ -1557,13 +1638,13 @@ export default function VirtualOfficePage() {
         </div>
       )}
 
-      {/* 9. DARK GLASS SLIDE-OVER MODAL: LAB BEHAVIOR & TREN */}
+      {/* 9. DARK GLASS SLIDE-OVER MODAL: STUDIO AGEN HUMAN BEHAVIOR */}
       {activeDrawer === "lab" && (
         <div
           className="fixed inset-0 z-50 flex justify-end bg-black/70 backdrop-blur-sm"
           role="dialog"
           aria-modal="true"
-          aria-label="Lab Human Behavior & Radar Tren Indonesia"
+          aria-label="Studio Agen Human Behavior & Alur 3 Algoritma"
           onClick={() => setActiveDrawer(null)}
         >
           <div
@@ -1577,11 +1658,11 @@ export default function VirtualOfficePage() {
                 </div>
                 <div>
                   <h2 className="text-base font-extrabold text-white sm:text-lg">
-                    Human Behavior Lab &amp; Radar Tren Harian Indonesia
+                    Studio Agen Human Behavior • Tema → Naskah → 3 Algoritma
                   </h2>
                   <p className="text-xs text-slate-400">
-                    Riset paper ilmiah peer-reviewed + Hook &ldquo;Kenapa kita
-                    harus...&rdquo; siap antre ke Cloud
+                    Sinyal komentar 3 medsos + tren harian disusun jadi paket
+                    siap kirim ke Agen Upload
                   </p>
                 </div>
               </div>
@@ -1589,37 +1670,8 @@ export default function VirtualOfficePage() {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  disabled={isRefreshing}
-                  onClick={async () => {
-                    setIsRefreshing(true);
-                    try {
-                      await fetch("/api/lab/run", { method: "POST" });
-                      const r = await fetch("/api/dashboard", {
-                        cache: "no-store",
-                      });
-                      if (r.ok) {
-                        const next = (await r.json()) as DashboardPayload;
-                        setDashboard(next);
-                      }
-                    } catch {
-                      // keep existing snapshot
-                    } finally {
-                      setIsRefreshing(false);
-                    }
-                  }}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-violet-400/35 bg-violet-500/20 px-3 py-2 text-xs font-bold text-violet-100 transition hover:bg-violet-500/35 disabled:opacity-50"
-                >
-                  <RefreshCw
-                    className={`h-3.5 w-3.5 ${
-                      isRefreshing ? "animate-spin" : ""
-                    }`}
-                  />
-                  {isRefreshing ? "Menarik Tren..." : "Riset Live Sekarang"}
-                </button>
-                <button
-                  type="button"
                   onClick={() => setActiveDrawer(null)}
-                  aria-label="Tutup Lab Behavior"
+                  aria-label="Tutup Studio Behavior"
                   className="rounded-xl border border-slate-800 bg-slate-900 p-2 text-slate-400 transition hover:border-slate-600 hover:text-white"
                 >
                   <X className="h-4 w-4" />
@@ -1627,23 +1679,52 @@ export default function VirtualOfficePage() {
               </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-5">
+            <div className="flex-1 overflow-y-auto p-4 sm:p-5">
               <BehaviorLabPanel
+                themePackages={themePackages}
                 trends={dashboard.trends}
                 playbook={dashboard.playbook}
-                onCreateFromTrend={handleCreateFromTrend}
+                onSendPackageToUpload={handleSendPackageToUpload}
+                onPackageCreated={handlePackageCreated}
+                onRefreshDashboard={() => fetchDashboard(true)}
               />
             </div>
           </div>
         </div>
       )}
 
-      {/* 10. CLOUD UPLOAD QUEUE MODAL */}
+      {/* 10. COLLABORATIVE UPLOAD QUEUE MODAL (3 ALGORITHMS) */}
       <UploadQueueModal
         isOpen={isUploadOpen}
         onClose={() => setIsUploadOpen(false)}
-        onQueued={handleVideoQueued}
-        prefill={queuePrefill}
+        onSuccess={handleVideoQueued}
+        prefillPackage={selectedUploadPackage}
+        availablePackages={themePackages}
+      />
+
+      {/* 10B. ANTI-AI-SLOP 3-PLATFORM COMMENTS REPLY MODAL */}
+      <CommentsReplyModal
+        isOpen={isCommentsOpen}
+        onClose={() => setIsCommentsOpen(false)}
+        comments={commentsList}
+        onRefreshDashboard={() => fetchDashboard(false)}
+      />
+
+      {/* 10C. 6-AGENT WORKFLOW & CHIEF ENGINEER MORNING/AFTERNOON REPORT MODAL */}
+      <ChiefWorkflowModal
+        isOpen={isChiefOpen}
+        onClose={() => setIsChiefOpen(false)}
+        briefings={chiefBriefings}
+        onRefreshDashboard={() => fetchDashboard(false)}
+        onOpenBehavior={() => setActiveDrawer("lab")}
+        onOpenComments={() => setIsCommentsOpen(true)}
+        onOpenUpload={handleOpenUploadBlank}
+      />
+
+      {/* 10D. TELEGRAM BOT 2-WAY WIZARD & 24/7 AUTOMATION MODAL */}
+      <TelegramAutomationModal
+        isOpen={isTelegramOpen}
+        onClose={() => setIsTelegramOpen(false)}
       />
 
       {/* 11. PANDUAN SETUP CLOUD GRATIS RP 0 MODAL (SETUP_GRATIS_RP0.md) */}
@@ -1857,6 +1938,7 @@ function AgentDossierModal({
   screen,
   onClose,
   onOpenPrimaryDrawer,
+  onOpenStats,
   onOpenSchedule,
 }: {
   deskState: DeskState;
@@ -1866,6 +1948,7 @@ function AgentDossierModal({
   screen?: ScreenMetric;
   onClose: () => void;
   onOpenPrimaryDrawer: () => void;
+  onOpenStats: () => void;
   onOpenSchedule: () => void;
 }) {
   const roomMeta = RUANGAN.find((r) => r.key === deskState.agen.ruang);
@@ -1873,12 +1956,21 @@ function AgentDossierModal({
     ? `${IDLE_LABEL[idleSpot]} (Siaga Kantor)`
     : deskState.doing.label;
 
+  const isSocialAgent =
+    deskState.desk.key === "tiktok" ||
+    deskState.desk.key === "youtube" ||
+    deskState.desk.key === "facebook";
+
   const primaryCtaLabel =
-    deskState.desk.key === "behavior_lab"
-      ? "Buka Lab Behavior & Tren"
-      : deskState.desk.key === "uploader"
-        ? "Buka Jadwal Upload Cloud"
-        : "Buka Statistik 3 Medsos";
+    deskState.desk.key === "chief"
+      ? "Buka Alur & Laporan Chief"
+      : deskState.desk.key === "behavior_lab"
+        ? "Buka Studio Tema & Naskah"
+        : deskState.desk.key === "uploader"
+          ? "Buka Agen Upload 3 Medsos"
+          : isSocialAgent
+            ? "Buka Balas Komentar Manusia"
+            : "Buka Statistik 3 Medsos";
 
   const fullSummary =
     laporan?.ringkasan ||
@@ -1987,8 +2079,9 @@ function AgentDossierModal({
 
         {/* Urgent Banner */}
         {deskState.urgent.length > 0 && (
-          <div className="mt-3.5 rounded-2xl border border-rose-500/45 bg-rose-500/15 px-3.5 py-2.5 text-xs font-bold text-rose-200">
-            ⚠ Mendesak: {deskState.urgent.join(" · ")}
+          <div className="mt-3.5 flex items-center gap-2 rounded-2xl border border-rose-500/45 bg-rose-500/15 px-3.5 py-2.5 text-xs font-bold text-rose-200">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-rose-300" />
+            <span>Mendesak: {deskState.urgent.join(" · ")}</span>
           </div>
         )}
 
@@ -2014,7 +2107,7 @@ function AgentDossierModal({
                   key={idx}
                   className="flex items-start gap-2 rounded-xl border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-xs font-semibold text-amber-100"
                 >
-                  <span className="mt-0.5 text-[#ffe45e]">⏳</span>
+                  <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#ffe45e]" />
                   <span>{w}</span>
                 </li>
               ))}
@@ -2054,7 +2147,18 @@ function AgentDossierModal({
               className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/35 bg-amber-400/15 px-3.5 py-2.5 text-xs font-bold text-[#ffe45e] transition hover:bg-amber-400/25"
             >
               <CloudUpload className="h-3.5 w-3.5" />
-              Jadwalkan Video
+              Upload 3 Medsos
+            </button>
+          )}
+
+          {isSocialAgent && (
+            <button
+              type="button"
+              onClick={onOpenStats}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-sky-400/35 bg-sky-400/15 px-3.5 py-2.5 text-xs font-bold text-sky-200 transition hover:bg-sky-400/25"
+            >
+              <BarChart3 className="h-3.5 w-3.5" />
+              Statistik 3 Medsos
             </button>
           )}
 

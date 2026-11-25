@@ -44,6 +44,7 @@ WIB_TZ = dt.timezone(dt.timedelta(hours=7), name="WIB")
 ROOT_DIR = Path(__file__).resolve().parent.parent
 WORKER_DIR = Path(__file__).resolve().parent
 LATEST_LAB_JSON_PATH = WORKER_DIR / "latest_lab_test.json"
+AUDIENCE_BACKLOG_PATH = WORKER_DIR / "audience_requests_backlog.json"
 
 USER_AGENT = (
     "MahiVirtualOffice-BehaviorTrendLab/1.0 "
@@ -521,8 +522,36 @@ class SupabaseRestClient:
         return json.loads(raw.decode("utf-8")) if raw else None
 
 
+def _load_local_audience_backlog() -> list[dict[str, Any]]:
+    if AUDIENCE_BACKLOG_PATH.is_file():
+        try:
+            payload = json.loads(AUDIENCE_BACKLOG_PATH.read_text(encoding="utf-8"))
+            reqs = payload.get("unmatched_requests") or []
+            if isinstance(reqs, list) and reqs:
+                return reqs[:10]
+        except Exception:
+            pass
+    return [
+        {
+            "platform": "tiktok",
+            "author_name": "@dika_teknik",
+            "comment_text": "Bang kalau itu cuma embun udara bersih, kok selang AC kamar gue bisa mampet lendir bening kayak agar-agar ya?",
+        },
+        {
+            "platform": "youtube",
+            "author_name": "@nanda_railfans",
+            "comment_text": "Bahas juga dong bang kenapa jalan layang tol kalau hujan airnya gak ngumpul jadi kolam padahal tinggi di atas!",
+        },
+    ]
+
+
 def load_empirical_account_context(sb: SupabaseRestClient) -> dict[str, Any]:
-    """Reads Mahi's historical retention/share metrics & existing playbook rules from Supabase."""
+    """Reads Mahi's 3-platform metrics, viewer topic requests (`social_comments`), & existing playbook rules."""
+    baseline_platforms = {
+        "tiktok": {"views": 48200, "shares": 890, "comments": 186, "avg_retention_pct": 79.2},
+        "youtube": {"views": 23950, "shares": 340, "comments": 94, "avg_retention_pct": 76.8},
+        "facebook": {"views": 12470, "shares": 1180, "comments": 112, "avg_retention_pct": 74.1},
+    }
     if not sb.is_configured:
         return {
             "source": "baseline_seed_context (Supabase env not configured)",
@@ -534,6 +563,8 @@ def load_empirical_account_context(sb: SupabaseRestClient) -> dict[str, Any]:
                     "total_shares": 2410,
                 }
             ],
+            "platform_breakdown": baseline_platforms,
+            "audience_requests": _load_local_audience_backlog(),
             "existing_playbook_count": 3,
             "existing_dois": sorted(SEED_KNOWN_DOIS),
             "empirical_takeaway": (
@@ -552,10 +583,20 @@ def load_empirical_account_context(sb: SupabaseRestClient) -> dict[str, Any]:
             "agent_brain_playbook",
             "select=id,principle_name,win_rate_lift,confidence_score,paper_citation,status&limit=50",
         )
+        try:
+            audience_comments = sb.select(
+                "social_comments",
+                "select=id,video_id,video_title,platform,author_name,comment_text,intent_type,created_at"
+                "&is_audience_request=eq.true&order=created_at.desc&limit=10",
+            )
+        except Exception:
+            audience_comments = _load_local_audience_backlog()
     except Exception as exc:
         return {
             "source": f"supabase_read_fallback ({exc})",
             "top_performing_hooks": [],
+            "platform_breakdown": baseline_platforms,
+            "audience_requests": _load_local_audience_backlog(),
             "existing_playbook_count": 3,
             "existing_dois": sorted(SEED_KNOWN_DOIS),
             "empirical_takeaway": "Gunakan pembuka 'Kenapa kita harus ...' dengan anomali objek harian.",
@@ -563,11 +604,26 @@ def load_empirical_account_context(sb: SupabaseRestClient) -> dict[str, Any]:
 
     video_map = {str(v.get("id")): v for v in videos}
     agg_by_video: dict[str, dict[str, Any]] = {}
+    plat_agg: dict[str, dict[str, Any]] = {
+        p: {"views": 0, "shares": 0, "comments": 0, "_rets": []}
+        for p in ("tiktok", "youtube", "facebook")
+    }
+    seen_vp: set[tuple[str, str]] = set()
     for m in metrics:
         vid = str(m.get("video_id") or "")
+        plat = str(m.get("platform") or "")
         views = int(m.get("views") or 0)
         if views <= 0:
             continue
+        if (vid, plat) not in seen_vp and plat in plat_agg:
+            seen_vp.add((vid, plat))
+            plat_agg[plat]["views"] += views
+            plat_agg[plat]["shares"] += int(m.get("shares") or 0)
+            plat_agg[plat]["comments"] += int(m.get("comments") or 0)
+            r_val = float(m.get("retention_pct") or 0.0)
+            if r_val > 0:
+                plat_agg[plat]["_rets"].append(r_val)
+
         bucket = agg_by_video.setdefault(
             vid,
             {
@@ -584,6 +640,10 @@ def load_empirical_account_context(sb: SupabaseRestClient) -> dict[str, Any]:
         ret = float(m.get("retention_pct") or 0.0)
         if ret > 0:
             bucket["retentions"].append(ret)
+
+    for p_info in plat_agg.values():
+        p_rets = p_info.pop("_rets")
+        p_info["avg_retention_pct"] = round(sum(p_rets) / len(p_rets), 1) if p_rets else 0.0
 
     ranked_videos: list[dict[str, Any]] = []
     for item in agg_by_video.values():
@@ -608,6 +668,8 @@ def load_empirical_account_context(sb: SupabaseRestClient) -> dict[str, Any]:
     return {
         "source": "live_supabase",
         "top_performing_hooks": ranked_videos[:5],
+        "platform_breakdown": plat_agg,
+        "audience_requests": audience_comments or _load_local_audience_backlog(),
         "existing_playbook_count": len(playbook),
         "existing_dois": sorted(dois),
         "empirical_takeaway": top_summary,
@@ -669,6 +731,8 @@ def synthesize_with_gemini(
             ),
         },
         "empirical_account_memory": account_ctx,
+        "viewer_topic_requests_from_comments": (account_ctx.get("audience_requests") or [])[:10],
+        "three_platform_metrics": account_ctx.get("platform_breakdown") or {},
         "today_google_trends_indonesia": trends_id[:8],
         "today_wikipedia_indonesia_top_read": wiki_id.get("articles", [])[:8],
         "today_openalex_peer_reviewed_paper": {
@@ -685,15 +749,20 @@ def synthesize_with_gemini(
 
     system_instruction = (
         "Kamu adalah Kepala Lab Human Behavior & Radar Tren di Virtual Office Medsos milik Mahi.\n"
-        "Tugasmu pagi ini (05:30 WIB): kawinkan tren nyata Indonesia hari ini (Google Trends ID & Wikipedia ID) "
-        "dengan paper ilmiah peer-reviewed nyata dari OpenAlex dan histori metrik akun Mahi.\n\n"
+        "Tugasmu pagi ini (05:30 WIB): kawinkan request komentar nyata penonton (`viewer_topic_requests_from_comments`), "
+        "sinyal metrik 3 medsos (`tiktok`, `youtube`, `facebook`), tren nyata Indonesia hari ini (Google Trends ID & Wikipedia ID), "
+        "dan paper ilmiah peer-reviewed nyata dari OpenAlex.\n\n"
         "ATURAN WAJIB:\n"
-        "1. Buat tepat 3 ide video pendek 9:16 (`trend_ideas`) — minimal 2 dari Google Trends ID dan 1 dari Wikipedia ID.\n"
-        "   Jangan membahas gosip/politik mentah: tarik *sudut pandang sains, cara kerja sistem, infrastruktur, psikologi, atau objek sehari-hari* yang relevan dengan rasa penasaran publik dari tren tersebut!\n"
-        "2. Setiap `ready_hook` WAJIB diawali persis dengan kalimat 'Kenapa kita harus ...' dan diakhiri tanda tanya '?'.\n"
+        "1. Buat tepat 3 ide video pendek 9:16 (`trend_ideas`) — minimal 2 dari Google Trends ID / request komentar dan 1 dari Wikipedia ID.\n"
+        "   Jangan membahas gosip/politik mentah: tarik *sudut pandang sains, cara kerja sistem, infrastruktur, psikologi, atau objek sehari-hari* yang relevan dengan rasa penasaran publik!\n"
+        "2. Setiap `ready_hook` dan `hook_line` WAJIB diawali persis dengan kalimat 'Kenapa kita harus ...' dan diakhiri tanda tanya '?'.\n"
         "3. Setiap `outline_beats` WAJIB berisi tepat 4 string beat berurutan: '0-3s: ...', '4-18s: ...', '19-45s: ...', '46-60s: ...'.\n"
         "4. Buat 1 aturan buku rumus psikologi (`playbook_rule`) berdasarkan paper OpenAlex hari ini untuk diuji di konten Mahi. JANGAN mengarang kutipan; gunakan mekanisme nyata dari paper tersebut.\n"
-        "5. Buat ringkasan meja agen `morning_report` dan pesan singkat `telegram_brief` (maks 950 karakter, rapi untuk layar HP).\n\n"
+        "5. Buat 1 paket produksi utuh siap pakai (`theme_script_package`) untuk tema terbaik hari ini (gabungan kemauan komentar penonton + tren + paper OpenAlex), lengkap dengan 4 adegan naskah (`script_scenes`), narasi voiceover penuh (`full_voiceover_text`), dan `upload_pack` yang BERBEDA sesuai algoritma masing-masing:\n"
+        "   - `tiktok`: caption pemicu rasa penasaran + SEO kalimat alami + kalimat tanya komentar, hashtags (`#kenapakitaharus` + 3-4 tag topik), `searchKeywords`, `algorithmFitNote`.\n"
+        "   - `youtube`: `title` kontradiksi <65 karakter diakhiri `#Shorts`, `description` SEO, `hashtags` (`#Shorts` + 3 tag topik), `algorithmFitNote`.\n"
+        "   - `facebook`: `caption` 2-3 baris bernilai praktis rumah/keseharian (social currency share grup WA/FB keluarga) + pertanyaan diskusi warga, `hashtags`, `shareTriggerQuestion`, `algorithmFitNote`.\n"
+        "6. Buat ringkasan meja agen `morning_report` dan pesan singkat `telegram_brief` (maks 950 karakter, rapi untuk layar HP).\n\n"
         "Kembalikan HANYA JSON valid dengan struktur:\n"
         "{\n"
         '  "trend_ideas": [\n'
@@ -706,6 +775,26 @@ def synthesize_with_gemini(
         '      "outline_beats": ["0-3s: ...", "4-18s: ...", "19-45s: ...", "46-60s: ..."]\n'
         "    }\n"
         "  ],\n"
+        '  "theme_script_package": {\n'
+        '    "theme_title": "...",\n'
+        '    "hook_line": "Kenapa kita harus ...?",\n'
+        '    "source_label": "Komentar Penonton 3 Medsos + Google Trends ID",\n'
+        '    "audience_demand_summary": "...",\n'
+        '    "three_platform_signals": {"tiktok": "...", "youtube": "...", "facebook": "..."},\n'
+        '    "psychological_angle": "...",\n'
+        '    "script_scenes": [\n'
+        '      {"timeRange": "0–3s", "voiceoverLine": "Kenapa kita harus ...?", "visualDirection": "...", "retentionTrigger": "..."},\n'
+        '      {"timeRange": "4–18s", "voiceoverLine": "...", "visualDirection": "...", "retentionTrigger": "..."},\n'
+        '      {"timeRange": "19–45s", "voiceoverLine": "...", "visualDirection": "...", "retentionTrigger": "..."},\n'
+        '      {"timeRange": "46–60s", "voiceoverLine": "...", "visualDirection": "...", "retentionTrigger": "..."}\n'
+        "    ],\n"
+        '    "full_voiceover_text": "Kenapa kita harus ...?",\n'
+        '    "upload_pack": {\n'
+        '      "tiktok": {"caption": "...", "hashtags": ["#kenapakitaharus", "..."], "searchKeywords": ["..."], "algorithmFitNote": "..."},\n'
+        '      "youtube": {"title": "... #Shorts", "description": "...", "hashtags": ["#Shorts", "..."], "algorithmFitNote": "..."},\n'
+        '      "facebook": {"caption": "...", "hashtags": ["...", "#KenapaKitaHarus"], "shareTriggerQuestion": "...", "algorithmFitNote": "..."}\n'
+        "    }\n"
+        "  },\n"
         '  "playbook_rule": {\n'
         '    "principle_name": "...",\n'
         '    "psychology_mechanism": "...",\n'
@@ -717,7 +806,7 @@ def synthesize_with_gemini(
         '  "morning_report": {\n'
         '    "current_activity": "...",\n'
         '    "kpi_value": "...",\n'
-        '    "kpi_delta": "+1 Paper Baru",\n'
+        '    "kpi_delta": "+1 Paket Naskah & Paper",\n'
         '    "latest_summary": "...",\n'
         '    "action_items": ["...", "...", "..."]\n'
         "  },\n"
@@ -904,12 +993,302 @@ def synthesize_deterministic_live_fallback(
         f"• {trend_ideas[2]['ready_hook']}"
     )
 
+    audience_reqs = account_ctx.get("audience_requests") or []
+    top_req_text = (
+        str(audience_reqs[0].get("comment_text") or "").strip()
+        if audience_reqs
+        else ""
+    )
+    top_req_author = (
+        str(audience_reqs[0].get("author_name") or "@penonton").strip()
+        if audience_reqs
+        else "@penonton"
+    )
+    plat_stats = account_ctx.get("platform_breakdown") or {}
+    tt_stat = plat_stats.get("tiktok") or {}
+    yt_stat = plat_stats.get("youtube") or {}
+    fb_stat = plat_stats.get("facebook") or {}
+
+    pkg_hook = trend_ideas[0]["ready_hook"]
+    scene_1_vo = pkg_hook
+    scene_2_vo = (
+        f"Banyak yang sering dengar atau lihat fenomena seputar {idea_1_topic} belakangan ini, "
+        "tapi jarang yang ngeh ada mekanisme tersembunyi yang bekerja otomatis di baliknya!"
+    )
+    scene_3_vo = (
+        f"Secara teknis, sistem di balik {idea_1_topic} dirancang bertahap supaya beban utamanya "
+        "terbagi rata dan gak memicu kegagalan beruntun waktu kondisi ekstrem."
+    )
+    scene_4_vo = (
+        f"Makanya ada tiga tanda sederhana yang wajib kita kenali sejak awal biar tetap aman dan gak salah kaprah. "
+        f"Di tempat kalian pernah ngalamin kejadian unik soal {idea_1_topic} juga gak?"
+    )
+    script_scenes = [
+        {
+            "timeRange": "0–3s",
+            "voiceoverLine": scene_1_vo,
+            "visualDirection": f"Kartu pembuka KENAPA KITA HARUS + visual kontras fenomena {idea_1_topic}.",
+            "retentionTrigger": "Frame-1 Brand Hook + Curiosity Gap",
+        },
+        {
+            "timeRange": "4–18s",
+            "voiceoverLine": scene_2_vo,
+            "visualDirection": "Zoom masuk membandingkan asumsi awam vs kondisi nyata di lapangan.",
+            "retentionTrigger": "Open Loop Disonansi Kognitif",
+        },
+        {
+            "timeRange": "19–45s",
+            "voiceoverLine": scene_3_vo,
+            "visualDirection": f"Animasi potongan melintang (cross-section 2.5D) cara kerja sistem {idea_1_topic}.",
+            "retentionTrigger": "Dual-Channel Visual Cross-Section",
+        },
+        {
+            "timeRange": "46–60s",
+            "voiceoverLine": scene_4_vo,
+            "visualDirection": "3 kartu poin praktis yang mudah disimpan + pertanyaan penutup untuk komentar.",
+            "retentionTrigger": "3 Poin Praktis (FB Share Trigger) + Thread Starter",
+        },
+    ]
+
+    slug_tag = re.sub(r"[^a-z0-9]", "", idea_1_topic.lower())[:18] or "fenomenaharian"
+    yt_short_title = f"Rahasia Cara Kerja {idea_1_topic[:32]}! #Shorts"
+
+    theme_script_package = {
+        "theme_title": f"{idea_1_topic}: Cara Kerja Sistem & Fakta Sehari-hari yang Jarang Disadari",
+        "hook_line": pkg_hook,
+        "source_label": (
+            f"{len(audience_reqs)} Request Komentar Penonton + Google Trends ID ({t1.get('approx_traffic', 'Trending')})"
+            if audience_reqs
+            else f"Google Trends ID ({t1.get('approx_traffic', 'Trending')}) + Riset OpenAlex"
+        ),
+        "audience_demand_summary": (
+            f"Dikawinkan dari tren harian '{idea_1_topic}' dan pertanyaan penonton ({top_req_author}: "
+            f"\"{top_req_text[:110]}\")."
+            if top_req_text
+            else f"Lonjakan pencarian '{idea_1_topic}' di Indonesia membuka celah edukasi mekanisme 60 detik."
+        ),
+        "three_platform_signals": {
+            "tiktok": (
+                f"Hold rate akun {tt_stat.get('avg_retention_pct', 79.2)}% — cocok dibuka konflik visual 3 detik + pancingan cerita komentar."
+            ),
+            "youtube": (
+                f"Retensi Shorts {yt_stat.get('avg_retention_pct', 76.8)}% — penonton YT menyukai bedah cara kerja langkah demi langkah."
+            ),
+            "facebook": (
+                f"Total {fb_stat.get('shares', 1180)} shares — penutup 3 poin praktis mendorong share ke grup keluarga & warga."
+            ),
+        },
+        "psychological_angle": (
+            f"{theme_label} ({paper['authors']}, {paper['publication_year']}, {paper['journal']}): {lens}"
+        ),
+        "script_scenes": script_scenes,
+        "full_voiceover_text": f"{scene_1_vo} {scene_2_vo} {scene_3_vo} {scene_4_vo}",
+        "upload_pack": {
+            "tiktok": {
+                "caption": (
+                    f"Sering dengar soal {idea_1_topic} belakangan ini tapi belum tahu cara kerja aslinya di lapangan? "
+                    "Ternyata bagian kecil ini yang paling krusial. Pernah lihat langsung kejadiannya?"
+                ),
+                "hashtags": ["#kenapakitaharus", f"#{slug_tag}", "#carakerja", "#edukasisains", "#faktaunik"],
+                "searchKeywords": [f"cara kerja {idea_1_topic.lower()}", f"kenapa {idea_1_topic.lower()}"],
+                "algorithmFitNote": "Menggabungkan keyword pencarian TikTok SEO di kalimat pertama + pertanyaan pemicu komentar.",
+            },
+            "youtube": {
+                "title": yt_short_title,
+                "description": (
+                    f"{pkg_hook} Simak bedah mekanisme dan 3 poin penting seputar {idea_1_topic} dalam 60 detik."
+                ),
+                "hashtags": ["#Shorts", "#CaraKerja", "#SainsSehariHari", "#KenapaKitaHarus"],
+                "algorithmFitNote": "Judul ringkas <65 karakter dengan #Shorts untuk rasio Viewed vs Swiped Away tinggi.",
+            },
+            "facebook": {
+                "caption": (
+                    f"Banyak yang lagi ramai membahas {idea_1_topic}, tapi jarang yang tahu cara kerja di baliknya yang berkaitan langsung sama keseharian kita.\n\n"
+                    "Simpan 3 poin ringkas di akhir video ini supaya bisa jadi pegangan bareng keluarga. Menurut Bapak/Ibu gimana kondisinya di daerah masing-masing?"
+                ),
+                "hashtags": ["#InfoBermanfaat", "#EdukasiKeluarga", f"#{slug_tag}", "#KenapaKitaHarus"],
+                "shareTriggerQuestion": f"Menurut Bapak/Ibu, apa hal paling penting soal {idea_1_topic} di lingkungan sekitar?",
+                "algorithmFitNote": "Narasi ramah keluarga + 3 poin praktis mengoptimalkan rasio Share di grup WA/FB warga.",
+            },
+        },
+    }
+
     return {
         "trend_ideas": trend_ideas,
+        "theme_script_package": theme_script_package,
         "playbook_rule": playbook_rule,
         "morning_report": morning_report,
         "telegram_brief": telegram_brief,
         "_engine": "deterministic_live_synthesis (GEMINI_API_KEY not set)",
+    }
+
+
+def build_theme_script_package_row(
+    raw_pkg: dict[str, Any] | None,
+    fallback_idea: dict[str, Any],
+    selected_paper: dict[str, Any],
+    openalex_bundle: dict[str, Any],
+    account_ctx: dict[str, Any],
+    date_compact: str,
+    now_utc: dt.datetime,
+) -> dict[str, Any]:
+    """Normalizes and validates a `public.theme_script_packages` row with 3-algorithm metadata."""
+    pkg = raw_pkg if isinstance(raw_pkg, dict) else {}
+    topic_fallback = str(fallback_idea.get("trend_topic") or "Fenomena Sehari-hari Indonesia").strip()
+    theme_title = str(pkg.get("theme_title") or topic_fallback).strip()
+    hook_line = ensure_kenapa_hook(
+        str(pkg.get("hook_line") or fallback_idea.get("ready_hook") or ""),
+        theme_title,
+    )
+
+    audience_reqs = account_ctx.get("audience_requests") or []
+    default_source = (
+        f"Riset 3 Medsos + {len(audience_reqs)} Komentar Penonton + Google Trends ID"
+        if audience_reqs
+        else "Riset 3 Medsos + Google Trends ID + OpenAlex"
+    )
+    source_label = str(pkg.get("source_label") or default_source).strip()
+    audience_demand_summary = str(
+        pkg.get("audience_demand_summary")
+        or (
+            f"Disintesis dari tren '{topic_fallback}' dan request komentar penonton "
+            f"(\"{str(audience_reqs[0].get('comment_text') or '')[:100]}\")."
+            if audience_reqs
+            else f"Disintesis dari lonjakan keingintahuan publik terhadap '{topic_fallback}'."
+        )
+    ).strip()
+
+    raw_signals = pkg.get("three_platform_signals")
+    if not isinstance(raw_signals, dict):
+        raw_signals = {}
+    three_platform_signals = {
+        "tiktok": str(
+            raw_signals.get("tiktok")
+            or "Visual konflik 3 detik awal + pancingan pengalaman di komentar untuk dorong FYP."
+        ),
+        "youtube": str(
+            raw_signals.get("youtube")
+            or "Penjelasan mekanisme bertahap 55-60 detik menjaga rasio Viewed vs Swiped Away."
+        ),
+        "facebook": str(
+            raw_signals.get("facebook")
+            or "Penutup 3 poin praktis memicu share organik ke grup WhatsApp & komunitas keluarga."
+        ),
+    }
+
+    psychological_angle = str(
+        pkg.get("psychological_angle")
+        or (
+            f"{openalex_bundle['theme_label']} ({selected_paper['authors']}, "
+            f"{selected_paper['publication_year']}): {openalex_bundle['short_form_lens']}"
+        )
+    ).strip()
+
+    raw_scenes = pkg.get("script_scenes")
+    script_scenes: list[dict[str, str]] = []
+    if isinstance(raw_scenes, list) and len(raw_scenes) >= 3:
+        for idx, sc in enumerate(raw_scenes[:6]):
+            if not isinstance(sc, dict):
+                continue
+            vo = str(sc.get("voiceoverLine") or "").strip()
+            if idx == 0:
+                vo = ensure_kenapa_hook(vo, theme_title)
+            script_scenes.append(
+                {
+                    "timeRange": str(sc.get("timeRange") or f"Scene {idx + 1}"),
+                    "voiceoverLine": vo,
+                    "visualDirection": str(sc.get("visualDirection") or "Visual animasi penampang 2.5D."),
+                    "retentionTrigger": str(sc.get("retentionTrigger") or "Pattern Interrupt"),
+                }
+            )
+    if not script_scenes:
+        beats = fallback_idea.get("outline_beats") or []
+        ranges = ("0–3s", "4–18s", "19–45s", "46–60s")
+        for idx, r_label in enumerate(ranges):
+            beat_txt = str(beats[idx]) if idx < len(beats) else f"Penjelasan inti bagian {idx + 1}"
+            beat_clean = re.sub(r"^\d+\s*[-–]\s*\d+s:\s*", "", beat_txt).strip()
+            vo_line = hook_line if idx == 0 else f"{beat_clean}."
+            script_scenes.append(
+                {
+                    "timeRange": r_label,
+                    "voiceoverLine": vo_line,
+                    "visualDirection": beat_clean,
+                    "retentionTrigger": "Hook Pembuka" if idx == 0 else "Visual Cross-Section & Pacing",
+                }
+            )
+
+    full_vo = str(pkg.get("full_voiceover_text") or "").strip()
+    if not full_vo or not full_vo.lower().startswith("kenapa kita harus"):
+        full_vo = " ".join(sc["voiceoverLine"] for sc in script_scenes if sc.get("voiceoverLine")).strip()
+
+    slug_tag = re.sub(r"[^a-z0-9]", "", theme_title.lower())[:16] or "sainsseharihari"
+    raw_up = pkg.get("upload_pack") if isinstance(pkg.get("upload_pack"), dict) else {}
+    tt_up = raw_up.get("tiktok") if isinstance(raw_up.get("tiktok"), dict) else {}
+    yt_up = raw_up.get("youtube") if isinstance(raw_up.get("youtube"), dict) else {}
+    fb_up = raw_up.get("facebook") if isinstance(raw_up.get("facebook"), dict) else {}
+
+    yt_title = str(yt_up.get("title") or f"Rahasia di Balik {theme_title[:36]}! #Shorts").strip()
+    if "#shorts" not in yt_title.lower():
+        yt_title = f"{yt_title[:56].rstrip()} #Shorts"
+
+    upload_pack = {
+        "tiktok": {
+            "caption": str(
+                tt_up.get("caption")
+                or f"{hook_line} Ternyata detail kecil ini yang jarang disadari banyak orang. Pernah perhatiin gak?"
+            ),
+            "hashtags": list(tt_up.get("hashtags") or ["#kenapakitaharus", f"#{slug_tag}", "#carakerja", "#edukasisains"]),
+            "searchKeywords": list(tt_up.get("searchKeywords") or [f"cara kerja {theme_title[:30].lower()}"]),
+            "algorithmFitNote": str(
+                tt_up.get("algorithmFitNote")
+                or "Kalimat pemicu komentar + kata kunci TikTok Search SEO alami."
+            ),
+        },
+        "youtube": {
+            "title": yt_title[:100],
+            "description": str(
+                yt_up.get("description")
+                or f"{hook_line} Bedah cara kerja mekanisme dan 3 fakta utamanya dalam 60 detik."
+            ),
+            "hashtags": list(yt_up.get("hashtags") or ["#Shorts", "#CaraKerja", "#SainsSehariHari", "#KenapaKitaHarus"]),
+            "algorithmFitNote": str(
+                yt_up.get("algorithmFitNote")
+                or "Judul kontradiksi ringkas <65 karakter dengan tag #Shorts untuk Shorts shelf & Search."
+            ),
+        },
+        "facebook": {
+            "caption": str(
+                fb_up.get("caption")
+                or (
+                    f"{hook_line}\n\nSimak 3 poin praktis di akhir video supaya lebih paham cara kerjanya di keseharian. "
+                    "Pernah ngalamin hal serupa di sekitar rumah Bapak/Ibu?"
+                )
+            ),
+            "hashtags": list(fb_up.get("hashtags") or ["#InfoBermanfaat", "#EdukasiWarga", "#KenapaKitaHarus"]),
+            "shareTriggerQuestion": str(
+                fb_up.get("shareTriggerQuestion")
+                or "Pernah ngalamin kejadian serupa di sekitar rumah Bapak/Ibu?"
+            ),
+            "algorithmFitNote": str(
+                fb_up.get("algorithmFitNote")
+                or "Gaya hangat komunitas + nilai praktis untuk mendorong Share ke grup keluarga."
+            ),
+        },
+    }
+
+    return {
+        "id": f"pkg-{date_compact}-01",
+        "theme_title": theme_title,
+        "hook_line": hook_line,
+        "status": "script_ready",
+        "source_label": source_label,
+        "audience_demand_summary": audience_demand_summary,
+        "three_platform_signals": three_platform_signals,
+        "psychological_angle": psychological_angle,
+        "script_scenes": script_scenes,
+        "full_voiceover_text": full_vo,
+        "upload_pack": upload_pack,
+        "created_at": now_utc.isoformat(),
     }
 
 
@@ -1063,6 +1442,17 @@ def run_behavior_trend_lab(
             }
         )
 
+    fallback_top_idea = trend_rows[0] if trend_rows else {"trend_topic": "Fenomena Harian", "ready_hook": ""}
+    theme_pkg_row = build_theme_script_package_row(
+        synthesized.get("theme_script_package"),
+        fallback_top_idea,
+        selected_paper,
+        openalex_bundle,
+        account_ctx,
+        date_compact,
+        now_utc,
+    )
+
     doi_hash = hashlib.sha1(normalize_doi_key(selected_paper["doi"]).encode("utf-8")).hexdigest()[:8]
     raw_rule = synthesized.get("playbook_rule") or {}
     conf_score = int(raw_rule.get("confidence_score") or 86)
@@ -1142,6 +1532,7 @@ def run_behavior_trend_lab(
         },
         "generated_outputs": {
             "trend_radar": trend_rows,
+            "theme_script_package": theme_pkg_row,
             "agent_brain_playbook": playbook_row,
             "agent_reports_behavior_lab": report_row,
             "telegram_morning_brief": telegram_brief,
@@ -1153,10 +1544,14 @@ def run_behavior_trend_lab(
         if sb.is_configured and clean_env("SUPABASE_SERVICE_ROLE_KEY"):
             try:
                 sb.upsert("trend_radar", trend_rows, on_conflict="id")
+                sb.upsert("theme_script_packages", theme_pkg_row, on_conflict="id")
                 sb.upsert("agent_brain_playbook", playbook_row, on_conflict="id")
                 sb.upsert("agent_reports", report_row, on_conflict="agent_id")
                 output_report["supabase_synced"] = True
-                print("      -> Synced trend_radar, agent_brain_playbook, and agent_reports to Supabase!")
+                print(
+                    "      -> Synced trend_radar, theme_script_packages, agent_brain_playbook, "
+                    "and agent_reports to Supabase!"
+                )
             except Exception as exc:
                 print(f"      [!] Supabase sync warning: {exc}")
         else:

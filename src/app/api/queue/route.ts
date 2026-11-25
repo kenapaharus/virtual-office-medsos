@@ -1,14 +1,20 @@
-import { createClient } from "@supabase/supabase-js";
 import { NextResponse } from "next/server";
-import { isSupabaseConfigured, supabase } from "@/lib/supabase";
-import type { VideoPostSummary } from "@/lib/types";
+import {
+  ensureKenapaHookLine,
+  generateCollaborativeUploadPack,
+} from "@/lib/antiSlopEngine";
+import { getSupabaseWriteClient } from "@/lib/supabase";
+import type { PlatformAlgorithmPack, VideoPostSummary } from "@/lib/types";
 
 interface QueuePostBody {
   title?: unknown;
   hookLine?: unknown;
   caption?: unknown;
+  scriptText?: unknown;
+  uploadPack?: unknown;
   scheduledFor?: unknown;
   storagePath?: unknown;
+  packageId?: unknown;
 }
 
 interface InsertedVideoRow {
@@ -19,27 +25,24 @@ interface InsertedVideoRow {
   scheduled_for: string | null;
 }
 
-function getWriteClient() {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL || "";
-  const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
+function isCompleteUploadPack(raw: unknown): raw is PlatformAlgorithmPack {
+  if (!raw || typeof raw !== "object") return false;
+  const candidate = raw as Record<string, unknown>;
+  const tt = candidate.tiktok as Record<string, unknown> | undefined;
+  const yt = candidate.youtube as Record<string, unknown> | undefined;
+  const fb = candidate.facebook as Record<string, unknown> | undefined;
 
-  const hasValidServiceRole =
-    Boolean(url) &&
-    !url.includes("your-project.supabase.co") &&
-    Boolean(serviceKey) &&
-    serviceKey !== "your-service-role-key";
-
-  if (hasValidServiceRole) {
-    return createClient(url, serviceKey, {
-      auth: { persistSession: false, autoRefreshToken: false },
-    });
-  }
-
-  if (isSupabaseConfigured && supabase) {
-    return supabase;
-  }
-
-  return null;
+  return (
+    typeof tt?.caption === "string" &&
+    Array.isArray(tt?.hashtags) &&
+    Array.isArray(tt?.searchKeywords) &&
+    typeof yt?.title === "string" &&
+    typeof yt?.description === "string" &&
+    Array.isArray(yt?.hashtags) &&
+    typeof fb?.caption === "string" &&
+    Array.isArray(fb?.hashtags) &&
+    typeof fb?.shareTriggerQuestion === "string"
+  );
 }
 
 function resolveScheduledIso(raw: unknown): string {
@@ -100,17 +103,35 @@ export async function POST(request: Request) {
   }
 
   const rawHook = typeof body.hookLine === "string" ? body.hookLine.trim() : "";
-  const hookLine =
-    rawHook || `KENAPA KITA HARUS TAHU: ${title.toUpperCase()}?`;
-  const caption =
+  const hookLine = rawHook
+    ? ensureKenapaHookLine(rawHook, title)
+    : ensureKenapaHookLine("", title);
+  const rawCaption =
     typeof body.caption === "string" ? body.caption.trim() : "";
+  const scriptText =
+    typeof body.scriptText === "string" ? body.scriptText.trim() : "";
+  const packageId =
+    typeof body.packageId === "string" ? body.packageId.trim() : "";
+
+  // Jika uploadPack belum dikirim pemanggil, kolaborasi otomatis lintas 3 Agen Platform!
+  const uploadPack: PlatformAlgorithmPack = isCompleteUploadPack(
+    body.uploadPack
+  )
+    ? body.uploadPack
+    : await generateCollaborativeUploadPack({
+        title,
+        hookLine,
+        scriptText: scriptText || rawCaption,
+      });
+
+  const caption = rawCaption || uploadPack.tiktok.caption;
   const scheduledFor = resolveScheduledIso(body.scheduledFor);
   const storagePath =
     typeof body.storagePath === "string" && body.storagePath.trim().length > 0
       ? body.storagePath.trim()
       : `videos-queue/${Date.now()}-9x16.mp4`;
 
-  const client = getWriteClient();
+  const client = getSupabaseWriteClient();
 
   // Mode Demo (ketika env Supabase belum disambungkan)
   if (!client) {
@@ -121,6 +142,8 @@ export async function POST(request: Request) {
       publishedAt: formatWibLabel(scheduledFor),
       status: "scheduled",
       scheduledFor,
+      ...(scriptText ? { scriptText } : {}),
+      uploadPack,
       metrics: createZeroMetrics(),
     };
 
@@ -130,15 +153,28 @@ export async function POST(request: Request) {
         mode: "demo" as const,
         isLiveSupabase: false,
         message:
-          "Berhasil ditambahkan ke simulasi antrean (Mode Demo). Sambungkan Supabase sesuai SETUP_GRATIS_RP0.md untuk penyimpanan Cloud permanen.",
+          "Berhasil ditambahkan ke simulasi antrean lengkap dengan Paket Caption 3 Algoritma (TikTok, YT Shorts, FB Reels).",
         video: demoVideo,
+        uploadPack,
       },
       { status: 201 }
     );
   }
 
-  // Mode Live Supabase
-  const { data, error } = await client
+  // Mode Live Supabase — simpan seluruh kolom metadata 3 algoritma ke videos_queue
+  const tiktokHashtagsStr = uploadPack.tiktok.hashtags.join(" ");
+  const youtubeHashtagsStr = uploadPack.youtube.hashtags.join(" ");
+  const fbHashtagsStr = uploadPack.facebook.hashtags.join(" ");
+  const algorithmNotesPayload = {
+    tiktokSearchKeywords: uploadPack.tiktok.searchKeywords,
+    tiktokAlgorithmFitNote: uploadPack.tiktok.algorithmFitNote,
+    youtubeAlgorithmFitNote: uploadPack.youtube.algorithmFitNote,
+    fbShareTriggerQuestion: uploadPack.facebook.shareTriggerQuestion,
+    fbAlgorithmFitNote: uploadPack.facebook.algorithmFitNote,
+    uploadPack,
+  };
+
+  let { data, error } = await client
     .from("videos_queue")
     .insert({
       title,
@@ -147,9 +183,39 @@ export async function POST(request: Request) {
       storage_path: storagePath,
       status: "scheduled",
       scheduled_for: scheduledFor,
+      script_text: scriptText,
+      tiktok_caption: uploadPack.tiktok.caption,
+      tiktok_hashtags: tiktokHashtagsStr,
+      youtube_title: uploadPack.youtube.title,
+      youtube_description: uploadPack.youtube.description,
+      youtube_hashtags: youtubeHashtagsStr,
+      fb_caption: uploadPack.facebook.caption,
+      fb_hashtags: fbHashtagsStr,
+      algorithm_notes: algorithmNotesPayload,
     })
     .select("id, title, hook_line, status, scheduled_for")
     .single();
+
+  // Fallback kompatibilitas jika skema lama belum di-upgrade kolomnya
+  if (
+    error &&
+    /column .* does not exist|schema cache/i.test(error.message || "")
+  ) {
+    const retryRes = await client
+      .from("videos_queue")
+      .insert({
+        title,
+        hook_line: hookLine,
+        caption,
+        storage_path: storagePath,
+        status: "scheduled",
+        scheduled_for: scheduledFor,
+      })
+      .select("id, title, hook_line, status, scheduled_for")
+      .single();
+    data = retryRes.data;
+    error = retryRes.error;
+  }
 
   if (error || !data) {
     return NextResponse.json(
@@ -165,6 +231,13 @@ export async function POST(request: Request) {
     );
   }
 
+  if (packageId) {
+    await client
+      .from("theme_script_packages")
+      .update({ status: "queued_to_upload" })
+      .eq("id", packageId);
+  }
+
   const inserted = data as InsertedVideoRow;
   const scheduledIso = inserted.scheduled_for || scheduledFor;
 
@@ -175,6 +248,8 @@ export async function POST(request: Request) {
     publishedAt: formatWibLabel(scheduledIso),
     status: "scheduled",
     scheduledFor: scheduledIso,
+    ...(scriptText ? { scriptText } : {}),
+    uploadPack,
     metrics: createZeroMetrics(),
   };
 
@@ -184,8 +259,9 @@ export async function POST(request: Request) {
       mode: "live" as const,
       isLiveSupabase: true,
       message:
-        "Video berhasil masuk antrean Supabase Cloud! GitHub Actions akan mempublikasikan otomatis sesuai jadwal.",
+        "Video berhasil masuk antrean Supabase Cloud lengkap dengan metadata khusus TikTok, YouTube Shorts, dan Facebook Reels!",
       video: liveVideo,
+      uploadPack,
     },
     { status: 201 }
   );

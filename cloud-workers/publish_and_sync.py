@@ -206,29 +206,79 @@ def compute_tiktok_chunks(file_size: int) -> tuple[int, int]:
     return chunk_size, total_chunks
 
 
+VIDEOS_QUEUE_SELECT_COLS = (
+    "id,title,hook_line,caption,storage_path,status,scheduled_for,"
+    "tiktok_id,youtube_id,fb_id,created_at,"
+    "tiktok_caption,tiktok_hashtags,youtube_title,youtube_description,youtube_hashtags,"
+    "fb_caption,fb_hashtags"
+)
+
+
+def resolve_tiktok_publish_caption(row: dict[str, Any]) -> str:
+    """Prefer `tiktok_caption + ' ' + tiktok_hashtags` (fallback `caption` / `title`)."""
+    tt_cap = str(row.get("tiktok_caption") or "").strip()
+    tt_tags = str(row.get("tiktok_hashtags") or "").strip()
+    if tt_cap or tt_tags:
+        return " ".join(p for p in (tt_cap, tt_tags) if p).strip()
+    title = str(row.get("title") or "").strip()
+    caption = str(row.get("caption") or "").strip()
+    return caption if caption else title
+
+
+def resolve_facebook_reel_description(row: dict[str, Any]) -> str:
+    """Prefer `fb_caption + '\\n\\n' + fb_hashtags` (fallback `caption` / `hook_line`)."""
+    fb_cap = str(row.get("fb_caption") or "").strip()
+    fb_tags = str(row.get("fb_hashtags") or "").strip()
+    if fb_cap or fb_tags:
+        return "\n\n".join(p for p in (fb_cap, fb_tags) if p).strip()
+    title = str(row.get("title") or "").strip()
+    caption = str(row.get("caption") or "").strip()
+    hook_line = str(row.get("hook_line") or "").strip()
+    return caption or "\n\n".join(p for p in (title, hook_line) if p)
+
+
 def build_youtube_shorts_metadata(
     title: str,
     caption: str,
     hook_line: str,
     privacy_status: str,
+    *,
+    youtube_title: str = "",
+    youtube_description: str = "",
+    youtube_hashtags: str = "",
 ) -> dict[str, Any]:
-    """Build YouTube Data API v3 `snippet` + `status` payload ensuring `#shorts` shelf discovery."""
-    clean_title = (title or "Kenapa Kita Harus Tahu Ini?").strip()
-    if "#shorts" not in clean_title.lower() and len(clean_title) + 8 <= 100:
-        yt_title = f"{clean_title} #shorts"
+    """Build YouTube Data API v3 `snippet` + `status` payload preferring per-algorithm YT columns."""
+    preferred_title = (youtube_title or "").strip() or (title or "Kenapa Kita Harus Tahu Ini?").strip()
+    if "#shorts" not in preferred_title.lower() and len(preferred_title) + 8 <= 100:
+        yt_title = f"{preferred_title} #shorts"
     else:
-        yt_title = clean_title[:100]
+        yt_title = preferred_title[:100]
 
-    desc_parts = [p.strip() for p in (hook_line, caption) if p and p.strip()]
-    base_desc = "\n\n".join(desc_parts) if desc_parts else clean_title
+    yt_desc = (youtube_description or "").strip()
+    yt_tags_str = (youtube_hashtags or "").strip()
+    if yt_desc or yt_tags_str:
+        base_desc = " ".join(p for p in (yt_desc, yt_tags_str) if p).strip()
+    else:
+        desc_parts = [p.strip() for p in (hook_line, caption) if p and p.strip()]
+        base_desc = "\n\n".join(desc_parts) if desc_parts else preferred_title
+
     if "#shorts" not in base_desc.lower():
         base_desc = f"{base_desc}\n\n#shorts #edukasi #kenapakitaharus"
+
+    parsed_tags = [
+        t.lstrip("#").strip()
+        for t in re.findall(r"#?[A-Za-z0-9_]+", yt_tags_str)
+        if t.lstrip("#").strip()
+    ]
+    tag_list = list(
+        dict.fromkeys(["shorts", *parsed_tags, "edukasi", "kenapakitaharus", "sainsseharihari"])
+    )[:15]
 
     return {
         "snippet": {
             "title": yt_title,
             "description": base_desc[:4900],
-            "tags": ["shorts", "edukasi", "kenapakitaharus", "sainsseharihari"],
+            "tags": tag_list,
             "categoryId": "27",  # Education
         },
         "status": {
@@ -280,13 +330,16 @@ class SupabaseRestClient:
     def fetch_due_scheduled_videos(self, now_iso: str) -> list[dict[str, Any]]:
         url = f"{self.base_url}/rest/v1/videos_queue"
         params = {
-            "select": "*",
+            "select": VIDEOS_QUEUE_SELECT_COLS,
             "status": "eq.scheduled",
             "scheduled_for": f"lte.{now_iso}",
             "order": "scheduled_for.asc",
             "limit": "20",
         }
         resp = self._http.get(url, headers=self._headers(), params=params)
+        if resp.status_code == 400:
+            params["select"] = "*"
+            resp = self._http.get(url, headers=self._headers(), params=params)
         resp.raise_for_status()
         data = resp.json()
         return data if isinstance(data, list) else []
@@ -294,11 +347,14 @@ class SupabaseRestClient:
     def fetch_all_videos(self, limit: int = 200) -> list[dict[str, Any]]:
         url = f"{self.base_url}/rest/v1/videos_queue"
         params = {
-            "select": "*",
+            "select": VIDEOS_QUEUE_SELECT_COLS,
             "order": "created_at.desc",
             "limit": str(limit),
         }
         resp = self._http.get(url, headers=self._headers(), params=params)
+        if resp.status_code == 400:
+            params["select"] = "*"
+            resp = self._http.get(url, headers=self._headers(), params=params)
         resp.raise_for_status()
         data = resp.json()
         return data if isinstance(data, list) else []
@@ -465,6 +521,9 @@ def publish_youtube_short(
         caption=str(row.get("caption") or ""),
         hook_line=str(row.get("hook_line") or ""),
         privacy_status=config.youtube_privacy_status,
+        youtube_title=str(row.get("youtube_title") or ""),
+        youtube_description=str(row.get("youtube_description") or ""),
+        youtube_hashtags=str(row.get("youtube_hashtags") or ""),
     )
 
     init_url = (
@@ -509,9 +568,7 @@ def publish_facebook_reel(
     """Publish MP4 to Facebook Page Reels via Meta Graph API v21.0 3-phase flow."""
     file_size = mp4_path.stat().st_size
     title = str(row.get("title") or "").strip()
-    caption = str(row.get("caption") or "").strip()
-    hook_line = str(row.get("hook_line") or "").strip()
-    description = "\n\n".join(p for p in (title, caption or hook_line) if p)
+    description = resolve_facebook_reel_description(row)
 
     reels_endpoint = f"https://graph.facebook.com/{META_GRAPH_VERSION}/{config.fb_page_id}/video_reels"
 
@@ -575,9 +632,7 @@ def publish_tiktok_video(
     file_size = mp4_path.stat().st_size
     chunk_size, total_chunks = compute_tiktok_chunks(file_size)
 
-    title = str(row.get("title") or "").strip()
-    caption = str(row.get("caption") or "").strip()
-    full_caption = f"{title}\n\n{caption}".strip() if caption else title
+    full_caption = resolve_tiktok_publish_caption(row)
 
     mode = config.tiktok_post_mode
     if mode == "DIRECT_PUBLIC":
@@ -662,25 +717,42 @@ def process_scheduled_queue(
         demo_storage = "videos-queue/underpass-ghibli-9x16.mp4"
         norm_key = normalize_storage_object_key(demo_storage)
         chunk_sz, total_chunks = compute_tiktok_chunks(18_500_000)
+        demo_row = {
+            "title": "Kenapa Underpass Gak Kelelep Saat Hujan Deres?",
+            "caption": "Rahasia ruang pompa otomatis bawah tanah! #infrastruktur",
+            "hook_line": "KENAPA KITA HARUS TAHU RAHASIA UNDERPASS GAK KELELEP?",
+            "tiktok_caption": "Hujan deres berjam-jam tapi kolong underpass gak kelelep. Pernah denger bunyi JEGLUG pas lewat?",
+            "tiktok_hashtags": "#kenapakitaharus #infrastruktur #underpass #edukasisains",
+            "youtube_title": "Hujan Deras Tapi Underpass Gak Banjir? Ini Rahasianya! #Shorts",
+            "youtube_description": "Cara kerja ruang pompa otomatis bawah tanah (sump pit) underpass saat hujan deras.",
+            "youtube_hashtags": "#Shorts #Infrastruktur #SainsSehariHari",
+            "fb_caption": "Sering lewat kolong underpass pas hujan deras dan penasaran kenapa airnya gak menggenang? Ternyata ada pompa pelampung otomatis di balik betonnya.",
+            "fb_hashtags": "#EdukasiWarga #InfrastrukturKota #KenapaKitaHarus",
+        }
         yt_meta = build_youtube_shorts_metadata(
-            title="Kenapa Underpass Gak Kelelep Saat Hujan Deres?",
-            caption="Rahasia ruang pompa otomatis bawah tanah! #infrastruktur",
-            hook_line="KENAPA KITA HARUS TAHU RAHASIA UNDERPASS GAK KELELEP?",
+            title=demo_row["title"],
+            caption=demo_row["caption"],
+            hook_line=demo_row["hook_line"],
             privacy_status=config.youtube_privacy_status,
+            youtube_title=demo_row["youtube_title"],
+            youtube_description=demo_row["youtube_description"],
+            youtube_hashtags=demo_row["youtube_hashtags"],
         )
-        print(f"[Publisher][DRY-RUN] Querying videos_queue <= {now_iso}")
+        fb_desc_demo = resolve_facebook_reel_description(demo_row)
+        tt_cap_demo = resolve_tiktok_publish_caption(demo_row)
+        print(f"[Publisher][DRY-RUN] Querying videos_queue <= {now_iso} (3-algorithm columns selected)")
         print(f"[Publisher][DRY-RUN] Storage key normalized: '{demo_storage}' -> '{norm_key}'")
         print(
-            f"[Publisher][DRY-RUN] YouTube Shorts Resumable payload ready: "
+            f"[Publisher][DRY-RUN] YouTube Shorts 3-Algo payload ready: "
             f"title='{yt_meta['snippet']['title']}', privacy='{yt_meta['status']['privacyStatus']}'"
         )
         print(
             f"[Publisher][DRY-RUN] Facebook Page Reels Graph {META_GRAPH_VERSION} 3-phase "
-            f"(start -> rupload.facebook.com -> finish PUBLISHED) verified."
+            f"(fb_caption+fb_hashtags len={len(fb_desc_demo)}) verified."
         )
         print(
             f"[Publisher][DRY-RUN] TikTok Content Posting v2 mode='{config.tiktok_post_mode}', "
-            f"18.5MB sample -> chunk_size={chunk_sz}, total_chunks={total_chunks}."
+            f"tiktok_caption+tiktok_hashtags len={len(tt_cap_demo)}, chunk_size={chunk_sz}, total_chunks={total_chunks}."
         )
         print(
             f"[Publisher][DRY-RUN] Post-publish auto-cleanup DELETE "
@@ -816,8 +888,11 @@ def process_scheduled_queue(
                     f"🎵 TikTok Inbox Draft terkirim! (ID: <code>{escape_html(tt_id)}</code>)\n"
                     "👉 Buka aplikasi TikTok di HP -> Kotak Masuk (System Notifications) -> Tap Post!"
                 )
-                if caption:
-                    lines.append(f"\n📋 <b>Caption siap copy:</b>\n<code>{escape_html(caption[:600])}</code>")
+                tt_copy_caption = resolve_tiktok_publish_caption(row)
+                if tt_copy_caption:
+                    lines.append(
+                        f"\n📋 <b>Caption TikTok siap copy:</b>\n<code>{escape_html(tt_copy_caption[:600])}</code>"
+                    )
             else:
                 lines.append(f"🎵 TikTok Public Post Live! (ID: <code>{escape_html(tt_id)}</code>)")
 
