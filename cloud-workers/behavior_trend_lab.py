@@ -399,6 +399,18 @@ def fetch_openalex_behavior_papers(
     url = f"https://api.openalex.org/works?{params}"
     raw = http_request(url, headers={"Accept": "application/json"})
     payload = json.loads(raw.decode("utf-8"))
+    if not (payload.get("results") or []):
+        fallback_params = urllib.parse.urlencode(
+            {
+                "search": theme["search"],
+                "filter": "has_doi:true,type:article,cited_by_count:>50",
+                "per-page": "8",
+                "sort": "cited_by_count:desc",
+            }
+        )
+        url = f"https://api.openalex.org/works?{fallback_params}"
+        raw = http_request(url, headers={"Accept": "application/json"})
+        payload = json.loads(raw.decode("utf-8"))
 
     seen_dois = set(SEED_KNOWN_DOIS)
     if existing_dois:
@@ -628,6 +640,15 @@ def build_locked_citation(selected_paper: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+GEMINI_MODEL_CHAIN = (
+    "gemini-3.5-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-flash-lite-latest",
+    "gemini-flash-latest",
+)
+
+
 def synthesize_with_gemini(
     api_key: str,
     trends_id: list[dict[str, Any]],
@@ -635,10 +656,6 @@ def synthesize_with_gemini(
     openalex_bundle: dict[str, Any],
     account_ctx: dict[str, Any],
 ) -> dict[str, Any]:
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"gemini-2.5-flash:generateContent?key={urllib.parse.quote(api_key)}"
-    )
     paper = openalex_bundle["selected_paper"]
 
     prompt_payload = {
@@ -728,17 +745,34 @@ def synthesize_with_gemini(
         },
     }
 
-    raw = http_request(url, method="POST", json_body=req_body, timeout=45)
-    resp = json.loads(raw.decode("utf-8"))
-    candidates = resp.get("candidates") or []
-    if not candidates:
-        raise RuntimeError(f"Gemini returned empty candidates: {resp}")
-    text_out = (
-        ((candidates[0].get("content") or {}).get("parts") or [{}])[0].get("text") or ""
-    ).strip()
-    parsed = json.loads(text_out)
-    parsed["_engine"] = "gemini-2.5-flash"
-    return parsed
+    last_err: Exception | None = None
+    for model_id in GEMINI_MODEL_CHAIN:
+        url = (
+            "https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model_id}:generateContent?key={urllib.parse.quote(api_key)}"
+        )
+        body_copy = json.loads(json.dumps(req_body))
+        if "3.5-flash" in model_id and "lite" not in model_id:
+            body_copy["generationConfig"]["thinkingConfig"] = {"thinkingBudget": 0}
+        elif "3.1-flash-lite" in model_id:
+            body_copy["generationConfig"]["thinkingConfig"] = {"thinkingBudget": 0}
+        try:
+            raw = http_request(url, method="POST", json_body=body_copy, timeout=45, retries=1)
+            resp = json.loads(raw.decode("utf-8"))
+            candidates = resp.get("candidates") or []
+            if not candidates:
+                raise RuntimeError(f"Gemini ({model_id}) returned empty candidates: {resp}")
+            parts = (candidates[0].get("content") or {}).get("parts") or []
+            text_parts = [p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text")]
+            text_out = (text_parts[-1] if text_parts else "").strip()
+            parsed = json.loads(text_out)
+            parsed["_engine"] = model_id
+            return parsed
+        except Exception as exc:
+            last_err = exc
+            continue
+    assert last_err is not None
+    raise last_err
 
 
 def synthesize_deterministic_live_fallback(

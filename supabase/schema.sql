@@ -151,6 +151,12 @@ create policy "Allow public read trend_radar"
   to anon, authenticated
   using (true);
 
+grant usage on schema public to anon, authenticated, service_role;
+grant all privileges on all tables in schema public to service_role;
+grant all privileges on all sequences in schema public to service_role;
+grant select on public.videos_queue, public.platform_metrics, public.agent_reports, public.agent_brain_playbook, public.trend_radar to anon, authenticated;
+grant insert on public.videos_queue to anon, authenticated;
+
 -- Catatan: GitHub Actions Worker menggunakan SUPABASE_SERVICE_ROLE_KEY
 -- yang secara otomatis memiliki hak penuh baca/tulis ke seluruh tabel & bucket.
 
