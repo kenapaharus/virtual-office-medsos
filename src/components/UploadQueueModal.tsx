@@ -326,6 +326,13 @@ export default function UploadQueueModal({
     if (!isOpen) return;
     setActiveStep(1);
     setErrorMsg(null);
+    setScheduledFor((prev) => {
+      const parsed = new Date(prev);
+      if (!prev || Number.isNaN(parsed.getTime()) || parsed.getTime() <= Date.now()) {
+        return getDefaultPrimeTimeLocal(0, 18, 30);
+      }
+      return prev;
+    });
     if (prefillPackage) {
       applyPackageToForm(prefillPackage);
     } else {
@@ -471,6 +478,7 @@ export default function UploadQueueModal({
       const xhr = new XMLHttpRequest();
       xhr.open("PUT", signedUrl, true);
       xhr.setRequestHeader("Content-Type", file.type || "video/mp4");
+      xhr.setRequestHeader("x-upsert", "true");
       xhr.upload.onprogress = (ev) => {
         if (ev.lengthComputable) {
           setUploadProgress(Math.round((ev.loaded / ev.total) * 100));
@@ -481,9 +489,21 @@ export default function UploadQueueModal({
           setUploadProgress(100);
           resolve();
         } else {
+          let detail = "";
+          try {
+            const parsed = JSON.parse(xhr.responseText) as {
+              message?: string;
+              error?: string;
+            };
+            detail = parsed.message || parsed.error || "";
+          } catch {
+            detail = (xhr.responseText || "").trim().slice(0, 180);
+          }
           reject(
             new Error(
-              `Gagal unggah file MP4 ke Cloud Storage (HTTP ${xhr.status}). Pastikan ukuran file <= 50 MB.`
+              `Gagal unggah file MP4 ke Cloud Storage (HTTP ${xhr.status})${
+                detail ? `: ${detail}` : ""
+              }. Pastikan ukuran file <= 50 MB.`
             )
           );
         }
@@ -604,7 +624,10 @@ export default function UploadQueueModal({
         const signRes = await fetch("/api/queue/upload-url", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ fileName: selectedFile.name }),
+          body: JSON.stringify({
+            fileName: selectedFile.name,
+            fileSize: selectedFile.size,
+          }),
         });
         const signJson = (await signRes.json()) as {
           ok: boolean;
