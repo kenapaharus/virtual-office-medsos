@@ -285,11 +285,11 @@ values
     'KENAPA KITA HARUS PASANG SELANG PEMBUANGAN AC?',
     'Padahal kita gak pernah isi air ke dalam AC, tapi tiap hari netes berliter-liter! Ternyata itu uap lembap kamar yang diperas evaporator dingin. #sainsseharihari #edukasi #kenapakitaharus',
     'videos-queue/selang-ac-ghibli-9x16.mp4',
-    'published',
+    'scheduled',
     now() - interval '2 days',
-    'tt-demo-743910291',
-    'dQw4w9WgXcQ',
-    'fb-reel-918273645',
+    null,
+    null,
+    null,
     now() - interval '2 days'
   )
 on conflict (id) do update set
@@ -823,3 +823,15 @@ create table if not exists public.system_settings (
 alter table public.system_settings enable row level security;
 revoke all on public.system_settings from anon, authenticated;
 grant all privileges on public.system_settings to service_role;
+
+-- ============================================================================
+-- 11. HARDENING BUCKET UPLOAD VIDEO (idempotent, aman dijalankan berulang)
+--     Bucket privat 50 MB. Route /api/queue/upload-url juga membuat bucket ini
+--     otomatis bila belum ada, tetapi blok ini memastikan limit & visibilitas
+--     benar sejak setup awal.
+-- ============================================================================
+insert into storage.buckets (id, name, public, file_size_limit)
+values ('videos-queue', 'videos-queue', false, 52428800)
+on conflict (id) do update
+  set public = false,
+      file_size_limit = 52428800;
