@@ -159,32 +159,45 @@ export function TelegramAutomationModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 backdrop-blur-sm sm:p-5">
-      <div className="relative flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-sky-400/30 bg-[#111322] text-slate-100 shadow-2xl">
+    <div
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/75 p-0 backdrop-blur-sm sm:items-center sm:p-5"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="telegram-automation-modal-title"
+      onClick={onClose}
+    >
+      <div
+        className="relative flex max-h-[92dvh] w-full max-w-3xl flex-col overflow-hidden rounded-t-3xl border border-sky-400/30 bg-[#111322] text-slate-100 shadow-2xl sm:max-h-[92vh] sm:rounded-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-white/10 bg-[#171a2e] px-5 py-4">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-sky-500/20 text-sky-400">
+        <div className="flex shrink-0 items-center justify-between gap-3 border-b border-white/10 bg-[#171a2e] px-4 py-4 sm:px-5">
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-sky-500/20 text-sky-400">
               <Bot className="h-5 w-5" />
             </div>
-            <div>
-              <h2 className="text-base font-bold text-white sm:text-lg">
+            <div className="min-w-0">
+              <h2
+                id="telegram-automation-modal-title"
+                className="text-base font-bold leading-snug text-white sm:text-lg"
+              >
                 Sambungkan Bot Telegram HP (2 Arah • Gratis 24/7)
               </h2>
-              <p className="text-xs text-slate-400">
+              <p className="line-clamp-2 text-xs text-slate-400">
                 Terima Laporan Chief Pagi (07:00) & Sore (17:30) + perintah tim langsung dari chat Telegram HP lo
               </p>
             </div>
           </div>
           <button
             onClick={onClose}
-            className="rounded-lg p-2 text-slate-400 transition hover:bg-white/10 hover:text-white"
+            aria-label="Tutup pengaturan Telegram"
+            className="shrink-0 rounded-lg p-2 text-slate-400 transition hover:bg-white/10 hover:text-white"
           >
             <X className="h-5 w-5" />
           </button>
         </div>
 
-        <div className="flex-1 space-y-5 overflow-y-auto p-5">
+        <div className="min-h-0 flex-1 space-y-5 overflow-y-auto overscroll-contain p-4 pb-safe-sheet sm:p-5">
           {/* Status Banner */}
           <div
             className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border p-4 ${
@@ -193,19 +206,19 @@ export function TelegramAutomationModal({
                 : "border-amber-400/35 bg-amber-500/10"
             }`}
           >
-            <div className="flex items-center gap-3">
+            <div className="flex min-w-0 items-center gap-3">
               <Smartphone
-                className={`h-5 w-5 ${
+                className={`h-5 w-5 shrink-0 ${
                   status?.connected ? "text-emerald-400" : "text-amber-300"
                 }`}
               />
-              <div>
-                <div className="text-sm font-semibold text-white">
+              <div className="min-w-0">
+                <div className="break-words text-sm font-semibold text-white">
                   {status?.connected
                     ? `Tersambung Aktif ke @${status.botUsername} (${status.userName || "HP Mahi"} • ID ${status.maskedChatId})`
                     : "Belum Tersambung ke Telegram HP Lo (Cuma Butuh 60 Detik!)"}
                 </div>
-                <div className="text-xs text-slate-300">
+                <div className="break-words text-xs text-slate-300">
                   {status?.connected
                     ? "GitHub Actions Cloud 24/7 & Webhook 2-Arah otomatis mengirim laporan ke chat Telegram ini."
                     : "Telegram tidak memakai nomor HP mentah untuk bot resmi — cukup bikin Bot gratis lewat @BotFather lalu tempel tokennya di bawah."}
@@ -285,12 +298,12 @@ export function TelegramAutomationModal({
                     ? "Token sudah tersimpan aman di Cloud (isi hanya jika ingin ganti bot)"
                     : "Contoh: 7123456789:AAHxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
                 }
-                className="flex-1 rounded-xl border border-white/15 bg-black/40 px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
+                className="min-w-0 flex-1 rounded-xl border border-white/15 bg-black/40 px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-sky-400 focus:outline-none"
               />
               <button
                 onClick={handleConnect}
                 disabled={loading}
-                className="inline-flex items-center justify-center gap-2 rounded-xl bg-sky-400 px-4 py-2.5 text-xs font-bold text-slate-950 transition hover:bg-sky-300 disabled:opacity-50"
+                className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl bg-sky-400 px-4 py-2.5 text-xs font-bold text-slate-950 transition hover:bg-sky-300 disabled:opacity-50"
               >
                 {loading ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
@@ -301,7 +314,7 @@ export function TelegramAutomationModal({
               </button>
             </div>
 
-            <div className="flex items-center justify-between text-xs text-slate-400">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
               <button
                 type="button"
                 onClick={() => setShowManualChatId((v) => !v)}

@@ -254,12 +254,12 @@ export default function ChiefWorkflowModal({
         onClick={(e) => e.stopPropagation()}
       >
         {/* MODAL HEADER */}
-        <div className="flex items-start justify-between gap-3 border-b border-slate-800 px-4 py-4 sm:px-6">
-          <div className="flex items-start gap-3">
+        <div className="flex shrink-0 items-start justify-between gap-3 border-b border-slate-800 px-4 pt-safe pb-4 sm:px-6">
+          <div className="flex min-w-0 items-start gap-3">
             <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border border-amber-400/40 bg-amber-400/15 text-[#FFE45E]">
               <Workflow className="h-5 w-5" />
             </div>
-            <div>
+            <div className="min-w-0">
               <h2
                 id="chief-workflow-modal-title"
                 className="text-base font-extrabold text-white sm:text-lg"
@@ -277,14 +277,14 @@ export default function ChiefWorkflowModal({
             type="button"
             onClick={onClose}
             aria-label="Tutup panel Chief Engineer"
-            className="rounded-xl border border-slate-800 bg-slate-900 p-2 text-slate-400 transition hover:border-slate-600 hover:text-white"
+            className="shrink-0 rounded-xl border border-slate-800 bg-slate-900 p-2 text-slate-400 transition hover:border-slate-600 hover:text-white"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
         {/* SCROLLABLE CONTENT */}
-        <div className="flex-1 space-y-6 overflow-y-auto p-4 sm:p-6">
+        <div className="min-h-0 flex-1 space-y-6 overflow-y-auto overscroll-contain p-4 pb-safe-sheet sm:p-6">
           {/* =================================================================
               SECTION 1: VISUAL ALUR KERJA KOLABORASI 6 AGEN
           ================================================================= */}

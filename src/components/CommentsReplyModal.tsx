@@ -536,13 +536,13 @@ export default function CommentsReplyModal({
         onClick={(e) => e.stopPropagation()}
       >
         {/* HEADER */}
-        <div className="border-b border-slate-800 px-4 py-4 sm:px-6">
+        <div className="shrink-0 border-b border-slate-800 px-4 pt-safe pb-4 sm:px-6">
           <div className="flex items-start justify-between gap-3">
-            <div className="flex items-start gap-3">
+            <div className="flex min-w-0 items-start gap-3">
               <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border border-emerald-400/40 bg-emerald-500/15 text-emerald-300">
                 <MessageSquareText className="h-5 w-5" />
               </div>
-              <div>
+              <div className="min-w-0">
                 <h2
                   id="comments-reply-modal-title"
                   className="text-base font-extrabold text-white sm:text-lg"
@@ -562,7 +562,7 @@ export default function CommentsReplyModal({
               type="button"
               onClick={onClose}
               aria-label="Tutup kotak komentar"
-              className="rounded-xl border border-slate-800 bg-slate-900 p-2 text-slate-400 transition hover:border-slate-600 hover:text-white"
+              className="shrink-0 rounded-xl border border-slate-800 bg-slate-900 p-2 text-slate-400 transition hover:border-slate-600 hover:text-white"
             >
               <X className="h-4 w-4" />
             </button>
@@ -570,7 +570,7 @@ export default function CommentsReplyModal({
 
           {/* TOP FILTER PILLS + AUTO REPLY ALL BUTTON */}
           <div className="mt-4 flex flex-col justify-between gap-3 lg:flex-row lg:items-center">
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-nowrap items-center gap-1.5 overflow-x-auto pb-1 sm:flex-wrap sm:overflow-visible sm:pb-0">
               {filterButtons.map((pill) => {
                 const active = filterTab === pill.id;
                 return (
@@ -578,7 +578,7 @@ export default function CommentsReplyModal({
                     key={pill.id}
                     type="button"
                     onClick={() => setFilterTab(pill.id)}
-                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-extrabold transition ${
+                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-extrabold transition ${
                       active
                         ? "border-emerald-300/70 bg-emerald-400 text-slate-950 shadow-md"
                         : "border-slate-800 bg-slate-950/80 text-slate-300 hover:border-slate-600 hover:text-white"
@@ -637,7 +637,7 @@ export default function CommentsReplyModal({
         </div>
 
         {/* SCROLLABLE BODY */}
-        <div className="flex-1 space-y-4 overflow-y-auto p-4 sm:p-6">
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain p-4 pb-safe-sheet sm:p-6">
           {statusToast && (
             <div className="flex items-center justify-between gap-3 rounded-2xl border border-emerald-400/45 bg-emerald-500/15 px-4 py-2.5 text-xs font-semibold text-emerald-200">
               <div className="flex items-center gap-2">

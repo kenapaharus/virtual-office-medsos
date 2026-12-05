@@ -138,3 +138,25 @@ body {
 .pb-safe-nav {
   padding-bottom: calc(5.25rem + env(safe-area-inset-bottom, 0px));
 }
+
+/* Full-height overlays: keep headers below the notch and scroll bodies
+   above the home indicator. Unlayered so they win over Tailwind padding. */
+.pt-safe {
+  padding-top: max(1rem, env(safe-area-inset-top, 0px));
+}
+
+.pb-safe-sheet {
+  padding-bottom: calc(1.25rem + env(safe-area-inset-bottom, 0px));
+}
+
+@media (min-width: 640px) {
+  .pb-safe-sheet {
+    padding-bottom: 1.5rem;
+  }
+}
+
+/* Stop a modal's scroll from chaining into the drawer or page behind it. */
+[role="dialog"] .overflow-y-auto,
+[role="dialog"] .overflow-auto {
+  overscroll-behavior: contain;
+}

@@ -1,6 +1,12 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import type { DashboardPayload } from "./types";
 
+/** Nama bucket privat untuk file MP4 yang masuk antrean upload. */
+export const QUEUE_STORAGE_BUCKET = "videos-queue";
+
+/** Batas ukuran file video antrean (50 MB, sama dengan batas paket gratis Supabase). */
+export const QUEUE_MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || "";
 const supabaseAnonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "";
 

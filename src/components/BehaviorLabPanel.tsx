@@ -814,14 +814,14 @@ export default function BehaviorLabPanel({
             <>
               {/* Active Package Selector Bar */}
               <div className="flex flex-col justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-950/80 p-3.5 sm:flex-row sm:items-center">
-                <div className="flex items-center gap-2 text-xs text-slate-300">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-300">
                   <FileText className="h-4 w-4 shrink-0 text-violet-300" />
                   <span className="font-semibold">Paket Tema Aktif:</span>
                   <select
                     aria-label="Pilih paket tema"
                     value={selectedPkg.id}
                     onChange={(e) => setSelectedPkgId(e.target.value)}
-                    className="max-w-[72vw] rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-bold text-white focus:border-violet-400 focus:outline-none sm:max-w-md"
+                    className="w-full min-w-0 rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-bold text-white focus:border-violet-400 focus:outline-none sm:w-auto sm:max-w-md"
                   >
                     {localPackages.map((pkg) => (
                       <option key={pkg.id} value={pkg.id}>
@@ -1005,14 +1005,14 @@ export default function BehaviorLabPanel({
             <>
               {/* Active Theme Selector + Summary */}
               <div className="flex flex-col justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-950/80 p-3.5 sm:flex-row sm:items-center">
-                <div className="flex items-center gap-2 text-xs text-slate-300">
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-300">
                   <Hash className="h-4 w-4 shrink-0 text-[#FFE45E]" />
                   <span className="font-semibold">Paket Metadata untuk:</span>
                   <select
                     aria-label="Pilih paket untuk caption 3 algoritma"
                     value={selectedPkg.id}
                     onChange={(e) => setSelectedPkgId(e.target.value)}
-                    className="max-w-[72vw] rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-bold text-white focus:border-violet-400 focus:outline-none sm:max-w-md"
+                    className="w-full min-w-0 rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-bold text-white focus:border-violet-400 focus:outline-none sm:w-auto sm:max-w-md"
                   >
                     {localPackages.map((pkg) => (
                       <option key={pkg.id} value={pkg.id}>

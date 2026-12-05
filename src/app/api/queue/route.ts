@@ -3,7 +3,10 @@ import {
   ensureKenapaHookLine,
   generateCollaborativeUploadPack,
 } from "@/lib/antiSlopEngine";
-import { getSupabaseWriteClient } from "@/lib/supabase";
+import {
+  getSupabaseWriteClient,
+  QUEUE_STORAGE_BUCKET,
+} from "@/lib/supabase";
 import type { PlatformAlgorithmPack, VideoPostSummary } from "@/lib/types";
 
 interface QueuePostBody {
@@ -83,10 +86,23 @@ function createZeroMetrics(): VideoPostSummary["metrics"] {
   };
 }
 
+function resolveStoragePath(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 1024) return null;
+  // Izinkan URL eksternal (mis. hasil render cloud), tapi tolak path traversal.
+  if (!/^https?:\/\//i.test(trimmed) && trimmed.includes("..")) return null;
+  return trimmed;
+}
+
 export async function POST(request: Request) {
   let body: QueuePostBody;
   try {
-    body = (await request.json()) as QueuePostBody;
+    const parsed: unknown = await request.json();
+    body =
+      parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as QueuePostBody)
+        : {};
   } catch {
     return NextResponse.json(
       { ok: false, error: "Format request JSON tidak valid." },
@@ -126,10 +142,26 @@ export async function POST(request: Request) {
 
   const caption = rawCaption || uploadPack.tiktok.caption;
   const scheduledFor = resolveScheduledIso(body.scheduledFor);
+
+  const providedStoragePath = resolveStoragePath(body.storagePath);
+  if (
+    typeof body.storagePath === "string" &&
+    body.storagePath.trim().length > 0 &&
+    !providedStoragePath
+  ) {
+    return NextResponse.json(
+      {
+        ok: false,
+        error:
+          "storagePath tidak valid. Gunakan path bucket seperti videos-queue/nama-file.mp4 atau URL http(s) yang benar.",
+      },
+      { status: 400 }
+    );
+  }
+
   const storagePath =
-    typeof body.storagePath === "string" && body.storagePath.trim().length > 0
-      ? body.storagePath.trim()
-      : `videos-queue/${Date.now()}-9x16.mp4`;
+    providedStoragePath ||
+    `${QUEUE_STORAGE_BUCKET}/${Date.now()}-9x16.mp4`;
 
   const client = getSupabaseWriteClient();
 
@@ -223,9 +255,9 @@ export async function POST(request: Request) {
         ok: false,
         mode: "live" as const,
         isLiveSupabase: true,
-        error:
-          error?.message ||
-          "Gagal menyimpan ke tabel videos_queue. Pastikan supabase/schema.sql sudah dijalankan di SQL Editor.",
+        error: `Gagal menyimpan ke tabel videos_queue: ${
+          error?.message || "penyebab tidak diketahui"
+        }. Pastikan supabase/schema.sql sudah dijalankan di SQL Editor Supabase.`,
       },
       { status: 500 }
     );

@@ -20,10 +20,12 @@ import {
   BarChart3,
   BookOpenCheck,
   Brain,
+  Building2,
   CalendarClock,
   Camera,
   CheckCircle2,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   Clock,
   Cloud,
@@ -129,6 +131,64 @@ const BULAN = [
 
 type LightMode = "auto" | "siang" | "malam";
 type DrawerKind = "stats" | "lab" | null;
+type DockSectionId = "kantor" | "distribusi" | "lab" | "otomasi";
+
+// One source of truth for every full-screen overlay. Only one can be active at
+// a time, so Escape always closes the visible top layer and modals can never
+// stack on top of each other with an ambiguous DOM order.
+type OverlayState =
+  | { kind: "agent"; agentKey: string }
+  | { kind: "stats" }
+  | { kind: "lab" }
+  | { kind: "upload" }
+  | { kind: "comments" }
+  | { kind: "chief" }
+  | { kind: "telegram" }
+  | { kind: "setup" }
+  | null;
+type OverlayKind = NonNullable<OverlayState>["kind"];
+
+const DOCK_SECTION_STYLE: Record<
+  DockSectionId,
+  {
+    activeTab: string;
+    tabIcon: string;
+    tile: string;
+    badge: string;
+    rowIcon: string;
+  }
+> = {
+  kantor: {
+    activeTab: "border-amber-300/60 bg-amber-300 text-slate-950 shadow-lg shadow-amber-400/20",
+    tabIcon: "text-amber-300",
+    tile: "border-amber-400/35 bg-amber-400/15 text-amber-300",
+    badge: "border-amber-400/30 bg-amber-400/10 text-amber-200",
+    rowIcon: "text-amber-300",
+  },
+  distribusi: {
+    activeTab: "border-sky-300/60 bg-sky-300 text-slate-950 shadow-lg shadow-sky-400/20",
+    tabIcon: "text-sky-300",
+    tile: "border-sky-400/35 bg-sky-400/15 text-sky-300",
+    badge: "border-sky-400/30 bg-sky-400/10 text-sky-200",
+    rowIcon: "text-sky-300",
+  },
+  lab: {
+    activeTab: "border-violet-300/60 bg-violet-300 text-slate-950 shadow-lg shadow-violet-400/20",
+    tabIcon: "text-violet-300",
+    tile: "border-violet-400/35 bg-violet-400/15 text-violet-300",
+    badge: "border-violet-400/30 bg-violet-400/10 text-violet-200",
+    rowIcon: "text-violet-300",
+  },
+  otomasi: {
+    activeTab: "border-emerald-300/60 bg-emerald-300 text-slate-950 shadow-lg shadow-emerald-400/20",
+    tabIcon: "text-emerald-300",
+    tile: "border-emerald-400/35 bg-emerald-400/15 text-emerald-300",
+    badge: "border-emerald-400/30 bg-emerald-400/10 text-emerald-200",
+    rowIcon: "text-emerald-300",
+  },
+};
+
+type DockSectionStyle = (typeof DOCK_SECTION_STYLE)[DockSectionId];
 
 const PLATFORM_STYLE: Record<
   PlatformId,
@@ -265,18 +325,35 @@ export default function VirtualOfficePage() {
   const [gaya, setGaya] = useState<GayaId>(GAYA);
   const [pilihBuka, setPilihBuka] = useState(false);
   const [miniCollapsed, setMiniCollapsed] = useState(false);
+  const [openDockSection, setOpenDockSection] =
+    useState<DockSectionId | null>(null);
 
-  // Modals & Slide-Over Drawers
-  const [selectedAgentKey, setSelectedAgentKey] = useState<string | null>(null);
-  const [activeDrawer, setActiveDrawer] = useState<DrawerKind>(null);
+  // Modals & Slide-Over Drawers — one overlay state prevents stacking.
+  const [activeOverlay, setActiveOverlay] = useState<OverlayState>(null);
   const [videoFilter, setVideoFilter] = useState<
     "all" | "scheduled" | "published"
   >("all");
-  const [isUploadOpen, setIsUploadOpen] = useState(false);
-  const [isCommentsOpen, setIsCommentsOpen] = useState(false);
-  const [isChiefOpen, setIsChiefOpen] = useState(false);
-  const [isTelegramOpen, setIsTelegramOpen] = useState(false);
-  const [isSetupGuideOpen, setIsSetupGuideOpen] = useState(false);
+
+  const selectedAgentKey =
+    activeOverlay?.kind === "agent" ? activeOverlay.agentKey : null;
+  const activeDrawer: DrawerKind =
+    activeOverlay?.kind === "stats" || activeOverlay?.kind === "lab"
+      ? activeOverlay.kind
+      : null;
+  const isUploadOpen = activeOverlay?.kind === "upload";
+  const isCommentsOpen = activeOverlay?.kind === "comments";
+  const isChiefOpen = activeOverlay?.kind === "chief";
+  const isTelegramOpen = activeOverlay?.kind === "telegram";
+  const isSetupGuideOpen = activeOverlay?.kind === "setup";
+
+  const openOverlay = (overlay: NonNullable<OverlayState>) => {
+    setActiveOverlay(overlay);
+    setOpenDockSection(null);
+    setPilihBuka(false);
+  };
+  const closeOverlay = (kind?: OverlayKind) => {
+    setActiveOverlay((prev) => (!kind || prev?.kind === kind ? null : prev));
+  };
   const [selectedUploadPackage, setSelectedUploadPackage] =
     useState<ThemeScriptPackage | null>(null);
   const [toastBanner, setToastBanner] = useState<{
@@ -374,29 +451,42 @@ export default function VirtualOfficePage() {
     return () => window.clearInterval(id);
   }, [urlParams.rec]);
 
-  // Close open modals on Escape
+  // Close the topmost layer on Escape. The overlay union guarantees that a
+  // modal, the style popover, and the dock sheet are never stacked together.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
-      if (isSetupGuideOpen) setIsSetupGuideOpen(false);
-      else if (isUploadOpen) setIsUploadOpen(false);
-      else if (isCommentsOpen) setIsCommentsOpen(false);
-      else if (isChiefOpen) setIsChiefOpen(false);
-      else if (selectedAgentKey) setSelectedAgentKey(null);
-      else if (activeDrawer) setActiveDrawer(null);
+      if (activeOverlay) setActiveOverlay(null);
       else if (pilihBuka) setPilihBuka(false);
+      else if (openDockSection) setOpenDockSection(null);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [
-    isSetupGuideOpen,
-    isUploadOpen,
-    isCommentsOpen,
-    isChiefOpen,
-    selectedAgentKey,
-    activeDrawer,
-    pilihBuka,
-  ]);
+  }, [activeOverlay, pilihBuka, openDockSection]);
+
+  // Keep the background page still while any overlay is open.
+  const anyModalOpen = activeOverlay !== null;
+  const anyOverlayOpen =
+    anyModalOpen || openDockSection !== null || pilihBuka;
+
+  useEffect(() => {
+    if (!anyOverlayOpen) return;
+    const bodyOverflow = document.body.style.overflow;
+    const htmlOverflow = document.documentElement.style.overflow;
+    document.body.style.overflow = "hidden";
+    document.documentElement.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = bodyOverflow;
+      document.documentElement.style.overflow = htmlOverflow;
+    };
+  }, [anyOverlayOpen]);
+
+  // A modal always wins: close the dock sheet/style popover when one opens.
+  useEffect(() => {
+    if (!anyModalOpen) return;
+    setOpenDockSection(null);
+    setPilihBuka(false);
+  }, [anyModalOpen]);
 
   const gantiGaya = (id: GayaId) => {
     setGaya(id);
@@ -668,13 +758,12 @@ export default function VirtualOfficePage() {
   // Collaborative Agent Handlers
   const handleOpenUploadBlank = () => {
     setSelectedUploadPackage(null);
-    setIsUploadOpen(true);
+    openOverlay({ kind: "upload" });
   };
 
   const handleSendPackageToUpload = (pkg: ThemeScriptPackage) => {
-    setActiveDrawer(null);
     setSelectedUploadPackage(pkg);
-    setIsUploadOpen(true);
+    openOverlay({ kind: "upload" });
   };
 
   const handlePackageCreated = (pkg: ThemeScriptPackage) => {
@@ -709,11 +798,10 @@ export default function VirtualOfficePage() {
   };
 
   const handleAgentPrimaryAction = (agentKey: string) => {
-    setSelectedAgentKey(null);
     if (agentKey === "chief") {
-      setIsChiefOpen(true);
+      openOverlay({ kind: "chief" });
     } else if (agentKey === "behavior_lab") {
-      setActiveDrawer("lab");
+      openOverlay({ kind: "lab" });
     } else if (agentKey === "uploader") {
       handleOpenUploadBlank();
     } else if (
@@ -721,10 +809,32 @@ export default function VirtualOfficePage() {
       agentKey === "youtube" ||
       agentKey === "facebook"
     ) {
-      setIsCommentsOpen(true);
+      openOverlay({ kind: "comments" });
     } else {
-      setActiveDrawer("stats");
+      openOverlay({ kind: "stats" });
     }
+  };
+
+  const toggleDockSection = (section: DockSectionId) => {
+    setPilihBuka(false);
+    setOpenDockSection((prev) => (prev === section ? null : section));
+  };
+
+  const closeDockAndRun = (action: () => void) => {
+    setOpenDockSection(null);
+    setPilihBuka(false);
+    action();
+  };
+
+  const focusOfficeStage = () => {
+    setActiveOverlay(null);
+    setOpenDockSection(null);
+    setPilihBuka(false);
+  };
+
+  const toggleMissionBoardFromDock = () => {
+    setOpenDockSection(null);
+    setMiniCollapsed((prev) => !prev);
   };
 
   const filteredVideos = dashboard.videos.filter((vid) => {
@@ -735,6 +845,47 @@ export default function VirtualOfficePage() {
     return vid.status === "published";
   });
 
+  const dockSections: {
+    id: DockSectionId;
+    title: string;
+    shortTitle: string;
+    summary: string;
+    icon: typeof Video;
+  }[] = [
+    {
+      id: "kantor",
+      title: "Kantor",
+      shortTitle: "Kantor",
+      summary: `${working} bekerja · ${board.items.length} misi`,
+      icon: Building2,
+    },
+    {
+      id: "distribusi",
+      title: "Distribusi & Analitik",
+      shortTitle: "Distribusi",
+      summary: `${formatCompact(dashboard.totals.views7d)} views · ${dashboard.totals.queuedVideos} antrean`,
+      icon: BarChart3,
+    },
+    {
+      id: "lab",
+      title: "Lab & Riset",
+      shortTitle: "Lab & Riset",
+      summary: `${dashboard.trends.length} tren · ${dashboard.playbook.length} rumus`,
+      icon: Brain,
+    },
+    {
+      id: "otomasi",
+      title: "Otomasi & Tim",
+      shortTitle: "Otomasi",
+      summary: `${pendingCommentsCount} komen · ${chiefBriefings.length} briefing`,
+      icon: Workflow,
+    },
+  ];
+
+  const activeDockMeta = openDockSection
+    ? dockSections.find((section) => section.id === openDockSection) ?? null
+    : null;
+
   return (
     <div
       className="ko"
@@ -743,7 +894,11 @@ export default function VirtualOfficePage() {
       style={latar ? { background: latar } : undefined}
     >
       {/* 1. FULL-VIEWPORT 3D ISOMETRIC STAGE + HTML ANCHORED LAYER */}
-      <div className="ko-stage">
+      <div
+        className="ko-stage"
+        inert={anyModalOpen ? true : undefined}
+        aria-hidden={anyModalOpen ? true : undefined}
+      >
         <OfficeScene
           desks={desks}
           night={night}
@@ -786,8 +941,8 @@ export default function VirtualOfficePage() {
       </header>
 
       {/* FREE CAMERA INTERACTION HINT PILL */}
-      {freeCam && !urlParams.rec && (
-        <div className="pointer-events-none fixed top-[74px] left-1/2 z-[4] -translate-x-1/2 rounded-full border border-sky-400/40 bg-slate-950/85 px-3.5 py-1 text-[11px] font-bold text-sky-200 shadow-lg backdrop-blur-md">
+      {freeCam && !urlParams.rec && !toastBanner && (
+        <div className="pointer-events-none fixed top-[74px] left-1/2 z-[20] hidden -translate-x-1/2 rounded-full border border-sky-400/40 bg-slate-950/85 px-3.5 py-1 text-[11px] font-bold text-sky-200 shadow-lg backdrop-blur-md md:block">
           Geser/zoom bebas di layar 3D
         </div>
       )}
@@ -795,7 +950,11 @@ export default function VirtualOfficePage() {
       {/* TOAST FEEDBACK BANNER */}
       {toastBanner && (
         <div
-          className={`fixed top-20 left-1/2 z-50 flex w-[min(92vw,540px)] -translate-x-1/2 items-start justify-between gap-3 rounded-2xl border px-4 py-3 text-xs font-semibold shadow-2xl backdrop-blur-md ${
+          role="status"
+          aria-live="polite"
+          className={`pointer-events-none fixed top-20 left-1/2 flex w-[min(92vw,540px)] -translate-x-1/2 items-start justify-between gap-3 rounded-2xl border px-4 py-3 text-xs font-semibold shadow-2xl backdrop-blur-md ${
+            anyModalOpen || pilihBuka ? "z-[40]" : "z-[80]"
+          } ${
             toastBanner.tone === "emerald"
               ? "border-emerald-400/45 bg-slate-950/90 text-emerald-200"
               : "border-amber-400/45 bg-slate-950/90 text-amber-100"
@@ -809,7 +968,7 @@ export default function VirtualOfficePage() {
             type="button"
             onClick={() => setToastBanner(null)}
             aria-label="Tutup notifikasi"
-            className="rounded-lg p-1 text-slate-400 hover:text-white"
+            className="pointer-events-auto rounded-lg p-1 text-slate-400 hover:text-white"
           >
             <X className="h-4 w-4" />
           </button>
@@ -844,7 +1003,13 @@ export default function VirtualOfficePage() {
       {/* 3. COLLAPSIBLE MISSION BOARD (ko-mini) */}
       {!urlParams.rec && (
         <aside
-          className="ko-mini transition-all duration-200"
+          className={`ko-mini transition-all duration-200 ${
+            openDockSection || pilihBuka
+              ? "pointer-events-none invisible opacity-0"
+              : ""
+          }`}
+          aria-hidden={openDockSection || pilihBuka ? true : undefined}
+          inert={anyModalOpen ? true : undefined}
           style={
             miniCollapsed
               ? { width: "auto", maxWidth: "calc(100vw - 24px)", padding: "8px 13px" }
@@ -895,7 +1060,9 @@ export default function VirtualOfficePage() {
                   <li key={`${it.key}-${i}`}>
                     <button
                       type="button"
-                      onClick={() => setSelectedAgentKey(it.key)}
+                      onClick={() =>
+                        openOverlay({ kind: "agent", agentKey: it.key })
+                      }
                       className="w-full cursor-pointer text-left transition hover:opacity-85"
                     >
                       <b style={{ color: it.color }}>{it.name}</b>{" "}
@@ -922,7 +1089,14 @@ export default function VirtualOfficePage() {
 
       {/* 4. BOTTOM-RIGHT 17-STYLE 3D PICKER + SCENE CONTROL PILLS */}
       {TAMPIL_PEMILIH_GAYA && !urlParams.rec && (
-        <nav className="ko-gaya" aria-label="Kontrol & Gaya 3D">
+        <nav
+          className={`ko-gaya transition-opacity duration-200 ${
+            openDockSection ? "pointer-events-none invisible opacity-0" : ""
+          }`}
+          aria-label="Kontrol & Gaya 3D"
+          aria-hidden={openDockSection ? true : undefined}
+          inert={anyModalOpen ? true : undefined}
+        >
           {pilihBuka && (
             <ul>
               {DAFTAR_GAYA.map((x) => (
@@ -947,6 +1121,7 @@ export default function VirtualOfficePage() {
               type="button"
               onClick={toggleTimelapse}
               aria-pressed={lapseEnabled}
+              aria-label={`Timelapse ${lapseEnabled ? "aktif" : "nonaktif"}`}
               title="Putar siklus pagi, siang, dan malam dalam 30 detik"
               className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-[11px] font-bold backdrop-blur-md transition ${
                 lapseEnabled
@@ -955,12 +1130,13 @@ export default function VirtualOfficePage() {
               }`}
             >
               <FastForward className="h-3.5 w-3.5" />
-              <span>Timelapse</span>
+              <span className="hidden xl:inline">Timelapse</span>
             </button>
 
             <button
               type="button"
               onClick={cycleLightMode}
+              aria-label={`Cahaya: ${lightMode === "auto" ? "Auto" : lightMode === "siang" ? "Siang" : "Malam"}`}
               title="Ubah pencahayaan Auto / Siang / Malam"
               className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-[#271b3f]/85 px-2.5 py-1.5 text-[11px] font-bold text-white/90 backdrop-blur-md transition hover:border-white/35"
             >
@@ -971,7 +1147,7 @@ export default function VirtualOfficePage() {
               ) : (
                 <Moon className="h-3.5 w-3.5 text-indigo-300" />
               )}
-              <span>
+              <span className="hidden xl:inline">
                 {lightMode === "auto"
                   ? "Auto"
                   : lightMode === "siang"
@@ -984,6 +1160,7 @@ export default function VirtualOfficePage() {
               type="button"
               onClick={() => setFreeCam((v) => !v)}
               aria-pressed={freeCam}
+              aria-label={`Kamera: ${freeCam ? "Bebas" : "Sinematik"}`}
               title="Ganti antara kamera sutradara sinematik atau geser/zoom bebas"
               className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-[11px] font-bold backdrop-blur-md transition ${
                 freeCam
@@ -996,7 +1173,9 @@ export default function VirtualOfficePage() {
               ) : (
                 <Camera className="h-3.5 w-3.5 text-amber-300" />
               )}
-              <span>Kamera: {freeCam ? "Bebas" : "Sinematik"}</span>
+              <span className="hidden xl:inline">
+                Kamera: {freeCam ? "Bebas" : "Sinematik"}
+              </span>
             </button>
 
             <button
@@ -1004,11 +1183,14 @@ export default function VirtualOfficePage() {
               onClick={() =>
                 setQuality((q) => (q === "tinggi" ? "hemat" : "tinggi"))
               }
+              aria-label={`Kualitas: ${quality === "tinggi" ? "Tinggi" : "Hemat"}`}
               title="Ubah kualitas grafis 3D Tinggi / Hemat baterai"
               className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-[#271b3f]/85 px-2.5 py-1.5 text-[11px] font-bold text-white/90 backdrop-blur-md transition hover:border-white/35"
             >
               <Cpu className="h-3.5 w-3.5 text-emerald-300" />
-              <span>Kualitas: {quality === "tinggi" ? "Tinggi" : "Hemat"}</span>
+              <span className="hidden xl:inline">
+                Kualitas: {quality === "tinggi" ? "Tinggi" : "Hemat"}
+              </span>
             </button>
           </div>
 
@@ -1016,7 +1198,10 @@ export default function VirtualOfficePage() {
             type="button"
             className="ko-gaya-btn inline-flex items-center gap-1.5"
             aria-expanded={pilihBuka}
-            onClick={() => setPilihBuka((b) => !b)}
+            onClick={() => {
+              setOpenDockSection(null);
+              setPilihBuka((b) => !b);
+            }}
           >
             <Palette className="h-3.5 w-3.5 text-[#ffe45e]" />
             <span>Gaya: {g.nama} (17)</span>
@@ -1024,140 +1209,256 @@ export default function VirtualOfficePage() {
         </nav>
       )}
 
-      {/* 5. BOTTOM-CENTER TRANSLUCENT QUICK DOCK (COMPACT & MOBILE-FRIENDLY) */}
+      {/* 5. SECTION-BASED QUICK DOCK — ONE SECTION OPEN AT A TIME */}
       {!urlParams.rec && (
-        <div
-          role="toolbar"
-          aria-label="Menu Cepat Kolaborasi 6 Agen"
-          className="fixed bottom-[22px] left-1/2 z-[4] flex max-w-[calc(100vw-12px)] -translate-x-1/2 items-center gap-1 overflow-x-auto rounded-full border border-white/15 bg-[#120d24]/90 p-1.5 shadow-2xl backdrop-blur-xl [scrollbar-width:none] [&::-webkit-scrollbar]:hidden sm:gap-1.5"
+        <nav
+          aria-label="Menu utama kantor"
+          aria-hidden={anyModalOpen ? true : undefined}
+          inert={anyModalOpen ? true : undefined}
+          className="fixed inset-x-0 z-[30] flex flex-col items-center gap-2 px-2"
+          style={{ bottom: "calc(env(safe-area-inset-bottom, 0px) + 40px)" }}
         >
-          <button
-            type="button"
-            onClick={() => setIsChiefOpen((prev) => !prev)}
-            className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[11px] font-extrabold whitespace-nowrap transition sm:px-3 sm:text-xs ${
-              isChiefOpen
-                ? "bg-amber-400 text-slate-950 shadow-md"
-                : "text-slate-100 hover:bg-white/10"
-            }`}
-          >
-            <Workflow
-              className={`h-3.5 w-3.5 shrink-0 ${
-                isChiefOpen ? "text-slate-950" : "text-[#ffe45e]"
-              }`}
+          {openDockSection && (
+            <div
+              aria-hidden="true"
+              className="fixed inset-0 -z-10 bg-slate-950/35 backdrop-blur-[1px] md:hidden"
+              onClick={() => setOpenDockSection(null)}
             />
-            <span>Alur &amp; Chief</span>
-          </button>
+          )}
 
-          <button
-            type="button"
-            onClick={() =>
-              setActiveDrawer((prev) => (prev === "lab" ? null : "lab"))
-            }
-            className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[11px] font-extrabold whitespace-nowrap transition sm:px-3 sm:text-xs ${
-              activeDrawer === "lab"
-                ? "bg-violet-400 text-slate-950 shadow-md"
-                : "text-slate-100 hover:bg-white/10"
-            }`}
-          >
-            <Brain
-              className={`h-3.5 w-3.5 shrink-0 ${
-                activeDrawer === "lab" ? "text-slate-950" : "text-violet-300"
-              }`}
-            />
-            <span>Tema &amp; Naskah</span>
-            {themePackages.length > 0 && (
-              <span className="hidden rounded-full bg-violet-400/20 px-1.5 py-0.5 text-[10px] font-bold text-violet-200 md:inline">
-                {themePackages.length}
-              </span>
-            )}
-          </button>
+          {openDockSection && (
+            <section
+              id="dock-section-panel"
+              role="region"
+              aria-label={`Detail menu ${activeDockMeta?.title ?? openDockSection}`}
+              className="overflow-y-auto overscroll-contain rounded-3xl border border-white/15 bg-[#120d24]/95 text-slate-100 shadow-2xl backdrop-blur-xl"
+              style={{
+                width: "min(680px, calc(100vw - 16px))",
+                maxHeight: toastBanner
+                  ? "min(58dvh, 520px, calc(100dvh - 280px - env(safe-area-inset-bottom, 0px) - env(safe-area-inset-top, 0px)))"
+                  : "min(58dvh, 520px, calc(100dvh - 190px - env(safe-area-inset-bottom, 0px) - env(safe-area-inset-top, 0px)))",
+                animation: "ko-in 180ms cubic-bezier(0.22, 1, 0.36, 1)",
+              }}
+            >
+              {openDockSection === "kantor" && (
+                <>
+                  <DockPanelHeader
+                    icon={Building2}
+                    title="Kantor"
+                    summary={`${working} agen bekerja · ${idle} siaga · ${board.items.length} misi aktif`}
+                    style={DOCK_SECTION_STYLE.kantor}
+                    onClose={() => setOpenDockSection(null)}
+                  />
+                  <div className="space-y-1.5 p-2.5">
+                    <DockActionRow
+                      icon={Eye}
+                      label="Kembali ke Kantor 3D"
+                      description="Tutup semua panel dan kembali fokus ke stage kantor 3D."
+                      style={DOCK_SECTION_STYLE.kantor}
+                      onClick={focusOfficeStage}
+                    />
+                    <DockActionRow
+                      icon={Activity}
+                      label={
+                        miniCollapsed
+                          ? "Buka Mission Board"
+                          : "Lipat Mission Board"
+                      }
+                      description={`${board.items.length} misi · ${formatCompact(dashboard.totals.views7d)} views 7 hari · ${working} agen bekerja.`}
+                      badge={miniCollapsed ? "Tertutup" : "Terbuka"}
+                      style={DOCK_SECTION_STYLE.kantor}
+                      onClick={toggleMissionBoardFromDock}
+                    />
+                    <DockActionRow
+                      icon={Camera}
+                      label="Kontrol Tampilan 3D"
+                      description={`Cahaya ${lightMode} · Kamera ${freeCam ? "bebas" : "sinematik"} · Kualitas ${quality} · Gaya ${g.nama}.`}
+                      badge="Buka panel"
+                      style={DOCK_SECTION_STYLE.kantor}
+                      onClick={focusOfficeStage}
+                    />
+                  </div>
+                </>
+              )}
 
-          <button
-            type="button"
-            onClick={() => setIsCommentsOpen((prev) => !prev)}
-            className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[11px] font-extrabold whitespace-nowrap transition sm:px-3 sm:text-xs ${
-              isCommentsOpen
-                ? "bg-emerald-400 text-slate-950 shadow-md"
-                : "text-slate-100 hover:bg-white/10"
-            }`}
-          >
-            <MessageSquareText
-              className={`h-3.5 w-3.5 shrink-0 ${
-                isCommentsOpen ? "text-slate-950" : "text-emerald-300"
-              }`}
-            />
-            <span>Balas Komen</span>
-            {pendingCommentsCount > 0 && (
-              <span
-                className={`rounded-full px-1.5 py-0.5 text-[10px] font-black ${
-                  isCommentsOpen
-                    ? "bg-slate-950/20 text-slate-950"
-                    : "bg-emerald-500/25 text-emerald-200"
-                }`}
-              >
-                {pendingCommentsCount}
-              </span>
-            )}
-          </button>
+              {openDockSection === "distribusi" && (
+                <>
+                  <DockPanelHeader
+                    icon={BarChart3}
+                    title="Distribusi & Analitik"
+                    summary={`${formatCompact(dashboard.totals.views7d)} views 7 hari · ${dashboard.totals.queuedVideos} video di antrean Cloud`}
+                    style={DOCK_SECTION_STYLE.distribusi}
+                    onClose={() => setOpenDockSection(null)}
+                  />
+                  <div className="space-y-1.5 p-2.5">
+                    <DockActionRow
+                      icon={BarChart3}
+                      label="Statistik 3 Medsos"
+                      description="TikTok · YouTube Shorts · Facebook Reels · auto-refresh tiap 60 detik."
+                      badge={`${formatCompact(dashboard.totals.views7d)} views`}
+                      style={DOCK_SECTION_STYLE.distribusi}
+                      onClick={() =>
+                        closeDockAndRun(() => openOverlay({ kind: "stats" }))
+                      }
+                    />
+                    <DockActionRow
+                      icon={CloudUpload}
+                      label="Antrean Upload Cloud"
+                      description={`${dashboard.totals.queuedVideos} video · slot ${nextSlotWib} · auto-publish GitHub Actions 24/7.`}
+                      badge={`${dashboard.totals.queuedVideos} antrean`}
+                      style={DOCK_SECTION_STYLE.distribusi}
+                      onClick={() => closeDockAndRun(handleOpenUploadBlank)}
+                    />
+                  </div>
+                </>
+              )}
 
-          <button
-            type="button"
-            onClick={() =>
-              setActiveDrawer((prev) => (prev === "stats" ? null : "stats"))
-            }
-            className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[11px] font-extrabold whitespace-nowrap transition sm:px-3 sm:text-xs ${
-              activeDrawer === "stats"
-                ? "bg-sky-400 text-slate-950 shadow-md"
-                : "text-slate-100 hover:bg-white/10"
-            }`}
-          >
-            <BarChart3
-              className={`h-3.5 w-3.5 shrink-0 ${
-                activeDrawer === "stats" ? "text-slate-950" : "text-sky-300"
-              }`}
-            />
-            <span>Statistik</span>
-            <span className="hidden rounded-full bg-sky-400/20 px-1.5 py-0.5 text-[10px] font-bold text-sky-200 lg:inline">
-              {formatCompact(dashboard.totals.views7d)}
-            </span>
-          </button>
+              {openDockSection === "lab" && (
+                <>
+                  <DockPanelHeader
+                    icon={Brain}
+                    title="Lab & Riset"
+                    summary={`${dashboard.trends.length} tren harian · ${dashboard.playbook.length} rumus · ${themePackages.length} paket naskah`}
+                    style={DOCK_SECTION_STYLE.lab}
+                    onClose={() => setOpenDockSection(null)}
+                  />
+                  <div className="space-y-1.5 p-2.5">
+                    <DockActionRow
+                      icon={Brain}
+                      label="Studio Tema & Naskah"
+                      description="Tema → naskah voiceover → caption & hashtag 3 algoritma siap upload."
+                      badge={`${themePackages.length} paket`}
+                      style={DOCK_SECTION_STYLE.lab}
+                      onClick={() =>
+                        closeDockAndRun(() => openOverlay({ kind: "lab" }))
+                      }
+                    />
+                    <DockActionRow
+                      icon={Sparkles}
+                      label="Radar Tren Harian"
+                      description={`${dashboard.trends.length} topik tren Indonesia + ${dashboard.playbook.length} rumus playbook siap diracik.`}
+                      badge={`${dashboard.trends.length} tren`}
+                      style={DOCK_SECTION_STYLE.lab}
+                      onClick={() =>
+                        closeDockAndRun(() => openOverlay({ kind: "lab" }))
+                      }
+                    />
+                  </div>
+                </>
+              )}
 
-          <button
-            type="button"
-            onClick={() => setIsTelegramOpen(true)}
-            className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1.5 text-[11px] font-extrabold whitespace-nowrap transition sm:px-3 sm:text-xs ${
-              isTelegramOpen
-                ? "bg-sky-400 text-slate-950 shadow-md"
-                : "text-slate-100 hover:bg-white/10"
-            }`}
-          >
-            <MessageCircle
-              className={`h-3.5 w-3.5 shrink-0 ${
-                isTelegramOpen ? "text-slate-950" : "text-sky-300"
-              }`}
-            />
-            <span>Telegram HP</span>
-          </button>
+              {openDockSection === "otomasi" && (
+                <>
+                  <DockPanelHeader
+                    icon={Workflow}
+                    title="Otomasi & Tim"
+                    summary={`${chiefBriefings.length} briefing Chief · ${commentsList.length} komentar · ${pendingCommentsCount} perlu balasan`}
+                    style={DOCK_SECTION_STYLE.otomasi}
+                    onClose={() => setOpenDockSection(null)}
+                  />
+                  <div className="space-y-1.5 p-2.5">
+                    <DockActionRow
+                      icon={Workflow}
+                      label="Alur & Laporan Chief"
+                      description="Briefing pagi/sore, alur kerja 6 agen, dan keputusan yang menunggu."
+                      badge={`${chiefBriefings.length} briefing`}
+                      style={DOCK_SECTION_STYLE.otomasi}
+                      onClick={() =>
+                        closeDockAndRun(() => openOverlay({ kind: "chief" }))
+                      }
+                    />
+                    <DockActionRow
+                      icon={MessageSquareText}
+                      label="Balas Komentar"
+                      description={`${commentsList.length} komentar 3 medsos · balasan manusiawi anti-AI-slop.`}
+                      badge={`${pendingCommentsCount} pending`}
+                      style={DOCK_SECTION_STYLE.otomasi}
+                      onClick={() =>
+                        closeDockAndRun(() => openOverlay({ kind: "comments" }))
+                      }
+                    />
+                    <DockActionRow
+                      icon={MessageCircle}
+                      label="Telegram 2 Arah"
+                      description="Kontrol dari HP · approval, status Cloud Queue, dan automation 24/7."
+                      style={DOCK_SECTION_STYLE.otomasi}
+                      onClick={() =>
+                        closeDockAndRun(() => openOverlay({ kind: "telegram" }))
+                      }
+                    />
+                    <DockActionRow
+                      icon={BookOpenCheck}
+                      label="Panduan Cloud Rp 0"
+                      description="Supabase + GitHub Actions + Vercel free tier, tanpa kartu kredit."
+                      badge="15 menit"
+                      style={DOCK_SECTION_STYLE.otomasi}
+                      onClick={() =>
+                        closeDockAndRun(() => openOverlay({ kind: "setup" }))
+                      }
+                    />
+                  </div>
+                </>
+              )}
+            </section>
+          )}
 
-          <button
-            type="button"
-            onClick={handleOpenUploadBlank}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[#ffe45e] px-2.5 py-1.5 text-[11px] font-extrabold whitespace-nowrap text-slate-950 shadow-md transition hover:bg-amber-300 sm:px-3.5 sm:text-xs"
+          <div
+            role="toolbar"
+            aria-label="Pilih section menu kantor"
+            className="grid grid-cols-4 gap-1 rounded-[22px] border border-white/15 bg-[#120d24]/95 p-1.5 shadow-2xl backdrop-blur-xl"
+            style={{ width: "min(680px, calc(100vw - 16px))" }}
           >
-            <CloudUpload className="h-3.5 w-3.5 shrink-0" />
-            <span>Upload 3 Medsos</span>
-            <span className="rounded-full bg-slate-950/15 px-1.5 py-0.5 text-[10px] font-black">
-              {dashboard.totals.queuedVideos}
-            </span>
-          </button>
-        </div>
+            {dockSections.map((section) => {
+              const Icon = section.icon;
+              const style = DOCK_SECTION_STYLE[section.id];
+              const isOpen = openDockSection === section.id;
+              return (
+                <button
+                  key={section.id}
+                  type="button"
+                  aria-expanded={isOpen}
+                  aria-controls={isOpen ? "dock-section-panel" : undefined}
+                  onClick={() => toggleDockSection(section.id)}
+                  className={`flex min-w-0 flex-col items-start gap-1 rounded-2xl border px-2 py-2 text-left transition sm:px-3 sm:py-2.5 ${
+                    isOpen
+                      ? style.activeTab
+                      : "border-transparent text-slate-100 hover:bg-white/10"
+                  }`}
+                >
+                  <span className="flex w-full min-w-0 items-center gap-1.5">
+                    <Icon
+                      className={`h-4 w-4 shrink-0 ${
+                        isOpen ? "text-slate-950" : style.tabIcon
+                      }`}
+                    />
+                    <span className="truncate text-[11px] font-extrabold sm:text-xs">
+                      <span className="sm:hidden">{section.shortTitle}</span>
+                      <span className="hidden sm:inline">{section.title}</span>
+                    </span>
+                  </span>
+                  <span
+                    className={`w-full truncate text-[10px] font-semibold ${
+                      isOpen ? "text-slate-950/70" : "text-slate-400"
+                    }`}
+                  >
+                    {section.summary}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </nav>
       )}
 
       {/* 6. MANDATORY SUBTLE FOOTER CREDIT LINE (11px, non-intrusive) */}
-      {!urlParams.rec && (
+      {!urlParams.rec && !openDockSection && (
         <footer
-          className="pointer-events-auto fixed inset-x-0 bottom-[3px] z-[3] text-center leading-none"
-          style={{ fontSize: "11px" }}
+          className="pointer-events-auto fixed inset-x-0 z-[5] text-center leading-none"
+          inert={anyModalOpen ? true : undefined}
+          style={{
+            fontSize: "11px",
+            bottom: "max(3px, env(safe-area-inset-bottom, 0px))",
+          }}
         >
           <span className="inline-block rounded-full bg-black/30 px-2.5 py-0.5 text-white/65 backdrop-blur-sm">
             Template 3D oleh Maliki Saputra (@malikisaputra) —{" "}
@@ -1203,14 +1504,11 @@ export default function VirtualOfficePage() {
           }
           laporan={customLaporan[selectedDesk.desk.key]}
           screen={screens[selectedDesk.desk.key]}
-          onClose={() => setSelectedAgentKey(null)}
+          onClose={() => closeOverlay("agent")}
           onOpenPrimaryDrawer={() =>
             handleAgentPrimaryAction(selectedDesk.desk.key)
           }
-          onOpenStats={() => {
-            setSelectedAgentKey(null);
-            setActiveDrawer("stats");
-          }}
+          onOpenStats={() => openOverlay({ kind: "stats" })}
           onOpenSchedule={handleOpenUploadBlank}
         />
       )}
@@ -1222,19 +1520,19 @@ export default function VirtualOfficePage() {
           role="dialog"
           aria-modal="true"
           aria-label="Statistik 3 Medsos & Performa Video"
-          onClick={() => setActiveDrawer(null)}
+          onClick={() => closeOverlay("stats")}
         >
           <div
             className="flex h-full w-full max-w-4xl flex-col overflow-hidden border-l border-slate-700/80 bg-[#0B1120]/95 text-slate-100 shadow-2xl backdrop-blur-xl"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Slide-Over Header */}
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-5 py-4">
-              <div className="flex items-center gap-3">
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-5 py-4 pt-safe">
+              <div className="flex min-w-0 items-center gap-3">
                 <div className="flex h-10 w-10 items-center justify-center rounded-2xl border border-sky-400/35 bg-sky-400/15 text-sky-300">
                   <BarChart3 className="h-5 w-5" />
                 </div>
-                <div>
+                <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
                     <h2 className="text-base font-extrabold text-white sm:text-lg">
                       Statistik Lintas 3 Medsos &amp; Performa Video
@@ -1262,7 +1560,7 @@ export default function VirtualOfficePage() {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setIsSetupGuideOpen(true)}
+                  onClick={() => openOverlay({ kind: "setup" })}
                   className="inline-flex items-center gap-1.5 rounded-xl border border-violet-400/35 bg-violet-500/15 px-3 py-2 text-xs font-bold text-violet-200 transition hover:bg-violet-500/25"
                 >
                   <BookOpenCheck className="h-3.5 w-3.5" />
@@ -1285,9 +1583,9 @@ export default function VirtualOfficePage() {
 
                 <button
                   type="button"
-                  onClick={() => setActiveDrawer(null)}
+                  onClick={() => closeOverlay("stats")}
                   aria-label="Tutup panel statistik"
-                  className="rounded-xl border border-slate-800 bg-slate-900 p-2 text-slate-400 transition hover:border-slate-600 hover:text-white"
+                  className="shrink-0 rounded-xl border border-slate-800 bg-slate-900 p-2 text-slate-400 transition hover:border-slate-600 hover:text-white"
                 >
                   <X className="h-4 w-4" />
                 </button>
@@ -1295,7 +1593,7 @@ export default function VirtualOfficePage() {
             </div>
 
             {/* Slide-Over Body */}
-            <div className="flex-1 space-y-6 overflow-y-auto p-5">
+            <div className="min-h-0 flex-1 space-y-6 overflow-y-auto overscroll-contain p-5 pb-safe-sheet">
               {/* 4 Macro Metrics */}
               <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
                 <div className="rounded-2xl border border-slate-800/90 bg-[#111A2E] p-3.5">
@@ -1354,10 +1652,7 @@ export default function VirtualOfficePage() {
                     </span>
                     <button
                       type="button"
-                      onClick={() => {
-                        setActiveDrawer(null);
-                        handleOpenUploadBlank();
-                      }}
+                      onClick={handleOpenUploadBlank}
                       className="rounded-lg border border-amber-400/35 bg-amber-400/15 px-2 py-0.5 text-[11px] font-bold text-[#FFE45E] hover:bg-amber-400/25"
                     >
                       + Tambah
@@ -1457,10 +1752,7 @@ export default function VirtualOfficePage() {
 
                     <button
                       type="button"
-                      onClick={() => {
-                        setActiveDrawer(null);
-                        handleOpenUploadBlank();
-                      }}
+                      onClick={handleOpenUploadBlank}
                       className="inline-flex items-center gap-1.5 rounded-xl bg-[#FFE45E] px-3 py-1.5 text-xs font-extrabold text-slate-950 transition hover:bg-amber-300"
                     >
                       <Plus className="h-3.5 w-3.5 stroke-[2.5]" />
@@ -1645,18 +1937,18 @@ export default function VirtualOfficePage() {
           role="dialog"
           aria-modal="true"
           aria-label="Studio Agen Human Behavior & Alur 3 Algoritma"
-          onClick={() => setActiveDrawer(null)}
+          onClick={() => closeOverlay("lab")}
         >
           <div
             className="flex h-full w-full max-w-5xl flex-col overflow-hidden border-l border-violet-500/30 bg-[#0B1120]/95 text-slate-100 shadow-2xl backdrop-blur-xl"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between gap-3 border-b border-slate-800 px-5 py-4">
-              <div className="flex items-center gap-3">
+            <div className="flex shrink-0 items-center justify-between gap-3 border-b border-slate-800 px-5 py-4 pt-safe">
+              <div className="flex min-w-0 items-center gap-3">
                 <div className="flex h-10 w-10 items-center justify-center rounded-2xl border border-violet-400/35 bg-violet-500/15 text-violet-300">
                   <Brain className="h-5 w-5" />
                 </div>
-                <div>
+                <div className="min-w-0">
                   <h2 className="text-base font-extrabold text-white sm:text-lg">
                     Studio Agen Human Behavior • Tema → Naskah → 3 Algoritma
                   </h2>
@@ -1670,16 +1962,16 @@ export default function VirtualOfficePage() {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setActiveDrawer(null)}
+                  onClick={() => closeOverlay("lab")}
                   aria-label="Tutup Studio Behavior"
-                  className="rounded-xl border border-slate-800 bg-slate-900 p-2 text-slate-400 transition hover:border-slate-600 hover:text-white"
+                  className="shrink-0 rounded-xl border border-slate-800 bg-slate-900 p-2 text-slate-400 transition hover:border-slate-600 hover:text-white"
                 >
                   <X className="h-4 w-4" />
                 </button>
               </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-4 sm:p-5">
+            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 pb-safe-sheet sm:p-5">
               <BehaviorLabPanel
                 themePackages={themePackages}
                 trends={dashboard.trends}
@@ -1696,7 +1988,7 @@ export default function VirtualOfficePage() {
       {/* 10. COLLABORATIVE UPLOAD QUEUE MODAL (3 ALGORITHMS) */}
       <UploadQueueModal
         isOpen={isUploadOpen}
-        onClose={() => setIsUploadOpen(false)}
+        onClose={() => closeOverlay("upload")}
         onSuccess={handleVideoQueued}
         prefillPackage={selectedUploadPackage}
         availablePackages={themePackages}
@@ -1705,7 +1997,7 @@ export default function VirtualOfficePage() {
       {/* 10B. ANTI-AI-SLOP 3-PLATFORM COMMENTS REPLY MODAL */}
       <CommentsReplyModal
         isOpen={isCommentsOpen}
-        onClose={() => setIsCommentsOpen(false)}
+        onClose={() => closeOverlay("comments")}
         comments={commentsList}
         onRefreshDashboard={() => fetchDashboard(false)}
       />
@@ -1713,18 +2005,18 @@ export default function VirtualOfficePage() {
       {/* 10C. 6-AGENT WORKFLOW & CHIEF ENGINEER MORNING/AFTERNOON REPORT MODAL */}
       <ChiefWorkflowModal
         isOpen={isChiefOpen}
-        onClose={() => setIsChiefOpen(false)}
+        onClose={() => closeOverlay("chief")}
         briefings={chiefBriefings}
         onRefreshDashboard={() => fetchDashboard(false)}
-        onOpenBehavior={() => setActiveDrawer("lab")}
-        onOpenComments={() => setIsCommentsOpen(true)}
+        onOpenBehavior={() => openOverlay({ kind: "lab" })}
+        onOpenComments={() => openOverlay({ kind: "comments" })}
         onOpenUpload={handleOpenUploadBlank}
       />
 
       {/* 10D. TELEGRAM BOT 2-WAY WIZARD & 24/7 AUTOMATION MODAL */}
       <TelegramAutomationModal
         isOpen={isTelegramOpen}
-        onClose={() => setIsTelegramOpen(false)}
+        onClose={() => closeOverlay("telegram")}
       />
 
       {/* 11. PANDUAN SETUP CLOUD GRATIS RP 0 MODAL (SETUP_GRATIS_RP0.md) */}
@@ -1734,14 +2026,14 @@ export default function VirtualOfficePage() {
           role="dialog"
           aria-modal="true"
           aria-labelledby="setup-guide-title"
-          onClick={() => setIsSetupGuideOpen(false)}
+          onClick={() => closeOverlay("setup")}
         >
           <div
-            className="max-h-[88vh] w-full max-w-xl overflow-y-auto rounded-t-3xl border border-slate-700 bg-[#0F172A] p-5 text-slate-100 shadow-2xl sm:rounded-3xl sm:p-6"
+            className="max-h-[88dvh] w-full max-w-xl overflow-y-auto rounded-t-3xl border border-slate-700 bg-[#0F172A] p-5 pb-safe-sheet text-slate-100 shadow-2xl sm:rounded-3xl sm:p-6"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3.5">
-              <div>
+              <div className="min-w-0">
                 <span className="text-[11px] font-bold tracking-wider text-emerald-400 uppercase">
                   100% Free-Tier Cloud Stack · Tanpa Kartu Kredit
                 </span>
@@ -1754,9 +2046,9 @@ export default function VirtualOfficePage() {
               </div>
               <button
                 type="button"
-                onClick={() => setIsSetupGuideOpen(false)}
+                onClick={() => closeOverlay("setup")}
                 aria-label="Tutup panduan"
-                className="rounded-xl border border-slate-800 bg-slate-900 p-2 text-slate-400 hover:text-white"
+                className="shrink-0 rounded-xl border border-slate-800 bg-slate-900 p-2 text-slate-400 hover:text-white"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -1835,7 +2127,7 @@ export default function VirtualOfficePage() {
             <div className="mt-4 flex justify-end">
               <button
                 type="button"
-                onClick={() => setIsSetupGuideOpen(false)}
+                onClick={() => closeOverlay("setup")}
                 className="rounded-xl bg-[#FFE45E] px-4 py-2 text-xs font-extrabold text-slate-950 hover:bg-amber-300"
               >
                 Siap, Mengerti!
@@ -1987,12 +2279,12 @@ function AgentDossierModal({
       onClick={onClose}
     >
       <div
-        className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-t-3xl border border-white/15 bg-[#120d26]/95 p-5 text-slate-100 shadow-2xl backdrop-blur-xl sm:rounded-3xl sm:p-6"
+        className="max-h-[90dvh] w-full max-w-lg overflow-y-auto rounded-t-3xl border border-white/15 bg-[#120d26]/95 p-5 pb-safe-sheet text-slate-100 shadow-2xl backdrop-blur-xl sm:rounded-3xl sm:p-6"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
         <div className="flex items-start justify-between gap-3 border-b border-white/10 pb-4">
-          <div className="flex items-start gap-3">
+          <div className="flex min-w-0 items-start gap-3">
             <span
               className="mt-1 h-4 w-4 shrink-0 rounded-full shadow-lg"
               style={{
@@ -2000,7 +2292,7 @@ function AgentDossierModal({
                 boxShadow: `0 0 0 5px ${deskState.desk.color}33`,
               }}
             />
-            <div>
+            <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <h3 className="text-lg font-extrabold text-white">
                   {deskState.agen.nama}
@@ -2027,7 +2319,7 @@ function AgentDossierModal({
             type="button"
             onClick={onClose}
             aria-label="Tutup dossier agen"
-            className="rounded-xl border border-white/15 bg-white/5 p-2 text-slate-300 transition hover:bg-white/15 hover:text-white"
+            className="shrink-0 rounded-xl border border-white/15 bg-white/5 p-2 text-slate-300 transition hover:bg-white/15 hover:text-white"
           >
             <X className="h-4 w-4" />
           </button>
@@ -2180,5 +2472,94 @@ function AgentDossierModal({
         </div>
       </div>
     </div>
+  );
+}
+
+/* ============================================================================
+ * SECTION DOCK HEADER & ACTION ROW (progressive disclosure menu)
+ * ========================================================================== */
+function DockPanelHeader({
+  icon: Icon,
+  title,
+  summary,
+  style,
+  onClose,
+}: {
+  icon: typeof Video;
+  title: string;
+  summary: string;
+  style: DockSectionStyle;
+  onClose: () => void;
+}) {
+  return (
+    <div className="flex items-start justify-between gap-3 border-b border-white/10 px-3.5 py-3">
+      <div className="flex min-w-0 items-center gap-2.5">
+        <span
+          className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border ${style.tile}`}
+        >
+          <Icon className="h-4 w-4" />
+        </span>
+        <div className="min-w-0">
+          <h2 className="text-sm font-extrabold text-white">{title}</h2>
+          <p className="mt-0.5 text-[11px] leading-snug text-slate-400">
+            {summary}
+          </p>
+        </div>
+      </div>
+      <button
+        type="button"
+        onClick={onClose}
+        aria-label={`Tutup menu ${title}`}
+        className="shrink-0 rounded-xl border border-white/10 bg-white/5 p-1.5 text-slate-400 transition hover:border-white/25 hover:text-white"
+      >
+        <X className="h-4 w-4" />
+      </button>
+    </div>
+  );
+}
+
+function DockActionRow({
+  icon: Icon,
+  label,
+  description,
+  badge,
+  style,
+  onClick,
+}: {
+  icon: typeof Video;
+  label: string;
+  description: string;
+  badge?: string;
+  style: DockSectionStyle;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="group flex w-full items-center gap-2.5 rounded-2xl border border-white/10 bg-white/5 px-2.5 py-2.5 text-left transition hover:border-white/20 hover:bg-white/10 focus-visible:border-sky-400/60 focus-visible:outline-none"
+    >
+      <span
+        className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-slate-950/40 ${style.rowIcon}`}
+      >
+        <Icon className="h-4 w-4" />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="flex flex-wrap items-center gap-1.5">
+          <span className="text-xs font-extrabold text-white">{label}</span>
+          {badge && (
+            <span
+              className={`rounded-full border px-1.5 py-0.5 text-[9px] font-bold ${style.badge}`}
+            >
+              {badge}
+            </span>
+          )}
+        </span>
+        <span className="mt-0.5 block text-[10px] leading-snug text-slate-400 sm:text-[11px]">
+          {description}
+        </span>
+      </span>
+      <ChevronRight className="h-4 w-4 shrink-0 text-slate-500 transition group-hover:translate-x-0.5 group-hover:text-white" />
+    </button>
   );
 }
