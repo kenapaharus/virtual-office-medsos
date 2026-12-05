@@ -512,6 +512,8 @@ def configured_platform_names(runtimes: dict[str, PlatformRuntime]) -> list[str]
 
 
 def missing_env_for_runtime(runtime: PlatformRuntime, env: dict[str, str]) -> list[str]:
+    if runtime.configured:
+        return []
     if runtime.missing_env:
         return runtime.missing_env
     if runtime.module is None:

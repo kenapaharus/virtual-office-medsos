@@ -557,7 +557,8 @@ export default function UploadQueueModal({
     setActiveStep(nextStep);
   };
 
-  const handleNextStep = () => {
+  const handleNextStep = (e?: React.MouseEvent<HTMLButtonElement>) => {
+    e?.preventDefault();
     const stepError = validateStep(activeStep);
     if (stepError) {
       showStepError(stepError);
@@ -1918,6 +1919,7 @@ export default function UploadQueueModal({
 
                 {activeStep < WIZARD_STEPS.length ? (
                   <button
+                    key="wizard-next-step"
                     type="button"
                     onClick={handleNextStep}
                     className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-[#FFE45E] px-5 py-2.5 text-xs font-black text-slate-950 shadow-lg transition hover:bg-amber-300 sm:flex-none sm:text-sm"
@@ -1927,6 +1929,7 @@ export default function UploadQueueModal({
                   </button>
                 ) : (
                   <button
+                    key="wizard-submit"
                     type="submit"
                     disabled={isSubmitting}
                     className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-[#FFE45E] px-4 py-2.5 text-xs font-black text-slate-950 shadow-lg transition hover:bg-amber-300 disabled:opacity-60 sm:flex-none sm:text-sm"
