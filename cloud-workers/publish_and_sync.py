@@ -1554,6 +1554,19 @@ def persist_video_patch(
     return False
 
 
+def _is_permanent_storage_missing_error(exc: Exception) -> bool:
+    if isinstance(exc, httpx.HTTPStatusError):
+        if exc.response is not None and exc.response.status_code in (400, 404):
+            return True
+    text = str(exc).lower()
+    return (
+        "400 bad request" in text
+        or "404 not found" in text
+        or "not_found" in text
+        or "object not found" in text
+    )
+
+
 def process_scheduled_queue(
     client: Optional[SupabaseRestClient],
     config: WorkerConfig,
@@ -1694,10 +1707,12 @@ def process_scheduled_queue(
                 f"storage_path={storage_path or '(kosong)'}"
             )
             print(f"[Publisher] ERROR: {message}")
+            if video_id:
+                persist_video_patch(client, video_id, {"status": "failed"})
             send_telegram(
                 "<b>⚠️ Cloud Publisher: Baris Antrean Rusak</b>\n"
                 f"<code>{escape_html(message)}</code>\n"
-                "Baris tidak diubah; perbaiki data di videos_queue."
+                "Status baris ditandai failed agar tidak retry berulang."
             )
             continue
 
@@ -1708,15 +1723,27 @@ def process_scheduled_queue(
                 size_bytes = client.download_mp4(storage_path, local_mp4)
                 size_mb = round(size_bytes / (1024 * 1024), 2)
                 print(f"[Publisher] Downloaded '{title}' ({size_mb} MB) dari Supabase Storage.")
-            except Exception as exc:  # noqa: BLE001 - keep row scheduled for retry
+            except Exception as exc:  # noqa: BLE001 - keep row scheduled only for transient errors
                 result.failed += 1
                 err_msg = f"Gagal unduh MP4 '{title}' ({storage_path}): {exc}"
                 print(f"[Publisher] ERROR: {err_msg}")
+                permanent_missing = _is_permanent_storage_missing_error(exc)
+                if permanent_missing:
+                    persist_video_patch(client, video_id, {"status": "failed"})
+                    print(
+                        "[Publisher] File hilang permanen di Storage -> "
+                        "status diubah ke 'failed' agar tidak retry berulang."
+                    )
+                status_note = (
+                    "Status baris diubah ke failed agar tidak spam retry."
+                    if permanent_missing
+                    else "Status baris tidak diubah (tetap scheduled untuk retry)."
+                )
                 send_telegram(
                     f"<b>⚠️ Cloud Publisher Gagal Unduh MP4</b>\n"
                     f"Judul: <b>{escape_html(title)}</b>\n"
                     f"Error: <code>{escape_html(str(exc)[:300])}</code>\n"
-                    "Status baris tidak diubah (tetap scheduled untuk retry)."
+                    f"{status_note}"
                 )
                 continue
 

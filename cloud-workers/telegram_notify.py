@@ -116,6 +116,11 @@ def _post_json(url: str, payload: dict[str, object]) -> tuple[int, str]:
         return exc.code, body
 
 
+def is_telegram_notifications_enabled() -> bool:
+    raw = os.getenv("TELEGRAM_NOTIFICATIONS_ENABLED", "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
 def send_telegram(
     message: str,
     *,
@@ -125,6 +130,10 @@ def send_telegram(
 ) -> bool:
     """Send a notification message to Mahi's Telegram chat via Bot API."""
     if not message or not message.strip():
+        return False
+
+    if not is_telegram_notifications_enabled():
+        print("[Telegram] Notifikasi otomatis dimatikan (TELEGRAM_NOTIFICATIONS_ENABLED != true).")
         return False
 
     bot_token, chat_id = resolve_telegram_credentials()

@@ -760,6 +760,8 @@ def normalize_briefing_row(
 
 
 def send_telegram_message(bot_token: str, chat_id: str, text: str) -> bool:
+    if os.getenv("TELEGRAM_NOTIFICATIONS_ENABLED", "").strip().lower() not in {"1", "true", "yes", "on"}:
+        return False
     if not bot_token or not chat_id:
         return False
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
