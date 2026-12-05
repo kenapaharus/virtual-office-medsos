@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime as dt
+import importlib.util
 import math
 import os
 import pathlib
@@ -50,6 +51,39 @@ META_GRAPH_VERSION = "v21.0"
 TIKTOK_SINGLE_CHUNK_MAX_BYTES = 64 * 1024 * 1024  # 64 MB single PUT threshold
 TIKTOK_MULTI_CHUNK_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB multi-chunk size
 
+# Order used in logs/tables. Keep stable so `videos_queue` patch order is predictable.
+PLATFORM_ORDER = ("youtube", "facebook", "tiktok")
+PLATFORM_MODULE_NAMES = {
+    "youtube": "youtube_publisher",
+    "facebook": "facebook_publisher",
+    "tiktok": "tiktok_publisher",
+}
+PLATFORM_ID_COLUMNS = {
+    "youtube": "youtube_id",
+    "facebook": "fb_id",
+    "tiktok": "tiktok_id",
+}
+
+# Only used when a platform module is not available and the legacy inline
+# publisher below has to be used instead. Never used to claim configuration.
+LEGACY_REQUIRED_ENV = {
+    "youtube": ["YOUTUBE_CLIENT_ID", "YOUTUBE_CLIENT_SECRET", "YOUTUBE_REFRESH_TOKEN"],
+    "facebook": ["FB_PAGE_ID", "FB_PAGE_ACCESS_TOKEN"],
+    "tiktok": ["TIKTOK_ACCESS_TOKEN"],
+}
+
+# Status values returned by publisher modules and how we persist them.
+# NOTE: the TikTok module reports `inbox_draft`, but the existing dashboard
+# understands `draft_inbox`; both mean "delivered to inbox, NOT public yet".
+TIKTOK_DRAFT_MODULE_STATUSES = frozenset({"inbox_draft", "draft", "inbox", "pending_user"})
+TIKTOK_PROCESSING_MODULE_STATUSES = frozenset({"processing", "uploaded"})
+PUBLIC_MODULE_STATUSES = frozenset({"published", "posted", "public", "live"})
+DB_STATUS_PUBLISHED = "published"
+DB_STATUS_DRAFT_INBOX = "draft_inbox"
+DB_STATUS_PROCESSING = "processing"
+DB_STATUS_PARTIAL = "partial"
+
+
 PLACEHOLDER_TOKENS = (
     "your-project.supabase.co",
     "your-service-role-key",
@@ -61,24 +95,33 @@ PLACEHOLDER_TOKENS = (
 
 
 def load_dotenv_fallback() -> None:
-    """Lightweight stdlib `.env.local` / `.env` loader for local runs without extra deps."""
+    """Lightweight stdlib `.env.local` / `.env` loader for local runs without extra deps.
+
+    Existing process environment variables always win (GitHub Actions secrets are
+    never overwritten by a checked-in/local file).
+    """
     project_root = WORKER_DIR.parent
     for filename in (".env.local", ".env"):
         env_path = project_root / filename
         if not env_path.is_file():
             continue
         try:
-            for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-                line = raw_line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                key, _, val = line.partition("=")
-                key = key.strip()
-                val = val.strip().strip('"').strip("'")
-                if key and key not in os.environ:
-                    os.environ[key] = val
+            raw_text = env_path.read_text(encoding="utf-8-sig")
         except OSError:
-            pass
+            continue
+        for raw_line in raw_text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            if line.startswith("export "):
+                line = line[len("export ") :].lstrip()
+            key, _, val = line.partition("=")
+            key = key.strip()
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+                val = val[1:-1]
+            if key and key not in os.environ:
+                os.environ[key] = val
 
 
 def _is_configured(val: Optional[str]) -> bool:
@@ -89,6 +132,31 @@ def _is_configured(val: Optional[str]) -> bool:
         return False
     lowered = cleaned.lower()
     return not any(tok in lowered for tok in PLACEHOLDER_TOKENS)
+
+
+SECRET_ENV_KEY_MARKERS = ("TOKEN", "SECRET", "KEY", "PASSWORD", "PASSWD", "CREDENTIAL")
+
+
+def redact_sensitive_text(text: object, env: Optional[dict[str, str]] = None) -> str:
+    """Remove accidental token values from log lines before printing them.
+
+    The publisher modules already sanitize their own API errors; this is a last
+    line of defence so `platform_doctor.py` and the runners never echo secrets.
+    """
+    cleaned = str(text or "")
+    source = env if env is not None else os.environ
+    for key, raw_val in source.items():
+        if not any(marker in key.upper() for marker in SECRET_ENV_KEY_MARKERS):
+            continue
+        value = str(raw_val or "").strip()
+        if len(value) < 6:
+            continue
+        cleaned = cleaned.replace(value, "[REDACTED]")
+        encoded = urllib.parse.quote(value, safe="")
+        if encoded and encoded != value:
+            cleaned = cleaned.replace(encoded, "[REDACTED]")
+    return cleaned
+
 
 
 @dataclasses.dataclass
@@ -168,6 +236,579 @@ class WorkerConfig:
         return enabled
 
 
+# ============================================================================
+# PLATFORM MODULE ADAPTERS (defensive imports, honest results)
+# ============================================================================
+
+
+@dataclasses.dataclass
+class PlatformRuntime:
+    """Resolved status of one publisher module for this process."""
+
+    platform: str
+    module: Any = None
+    module_error: str = ""
+    configured: bool = False
+    missing_env: list[str] = dataclasses.field(default_factory=list)
+    check_result: Optional[dict[str, Any]] = None
+
+
+@dataclasses.dataclass
+class PublishOutcome:
+    """Normalized result of one platform call. Success needs a real post_id."""
+
+    platform: str
+    ok: bool = False
+    post_id: str = ""
+    url: str = ""
+    status: str = ""
+    error: str = ""
+    via: str = "module"  # "module" | "legacy"
+    skipped_existing: bool = False
+
+
+@dataclasses.dataclass
+class PublishSummary:
+    outcomes: list[PublishOutcome]
+    patch: dict[str, Any]
+    row_status: Optional[str]
+    errors: list[str]
+    succeeded_platforms: list[str]
+    failed_platforms: list[str]
+    tiktok_draft: bool = False
+    tiktok_processing: bool = False
+
+    @property
+    def any_ok(self) -> bool:
+        return bool(self.succeeded_platforms)
+
+    @property
+    def all_ok(self) -> bool:
+        return bool(self.outcomes) and not self.failed_platforms
+
+
+@dataclasses.dataclass
+class QueueProcessResult:
+    due: int = 0
+    published: int = 0
+    draft: int = 0
+    processing: int = 0
+    partial: int = 0
+    failed: int = 0
+    skipped: int = 0
+
+    @property
+    def had_failures(self) -> bool:
+        return self.failed > 0 or self.partial > 0
+
+
+def _env_aware_call(func: Any, env: Optional[dict[str, str]], *args: Any, **kwargs: Any) -> Any:
+    """Call a module function with `env=` when supported (contract says it is)."""
+    if env is None:
+        return func(*args, **kwargs)
+    try:
+        return func(*args, env=env, **kwargs)
+    except TypeError as exc:
+        import inspect
+
+        try:
+            signature = inspect.signature(func)
+        except (TypeError, ValueError):
+            raise exc
+        if "env" in signature.parameters:
+            raise
+        return func(*args, **kwargs)
+
+
+def load_platform_module(platform: str) -> tuple[Optional[Any], str]:
+    """Import one publisher module defensively.
+
+    Returns `(module, error)`. `module=None` + a clear error means the module is
+    not available. We never substitute a fake success implementation.
+    """
+    module_name = PLATFORM_MODULE_NAMES.get(platform)
+    if not module_name:
+        return None, f"platform tidak dikenal: {platform}"
+
+    try:
+        spec = importlib.util.find_spec(module_name)
+    except Exception as exc:  # noqa: BLE001 - import probing must not crash the worker
+        return None, f"modul belum tersedia ({module_name}.py): {type(exc).__name__}: {exc}"
+
+    if spec is None:
+        return None, f"modul belum tersedia ({module_name}.py)"
+
+    try:
+        module = importlib.import_module(module_name)
+    except Exception as exc:  # noqa: BLE001 - syntax/dependency errors become diagnostics
+        return None, f"gagal memuat {module_name}.py: {type(exc).__name__}: {exc}"
+
+    missing_contract = [
+        attr
+        for attr in ("PLATFORM", "REQUIRED_ENV", "is_configured", "check", "publish")
+        if not hasattr(module, attr)
+    ]
+    if missing_contract:
+        return None, (
+            f"modul {module_name}.py tidak memenuhi kontrak; atribut hilang: "
+            + ", ".join(missing_contract)
+        )
+    return module, ""
+
+
+def _legacy_platform_configured(platform: str, config: WorkerConfig) -> bool:
+    if platform == "youtube":
+        return config.has_youtube
+    if platform == "facebook":
+        return config.has_facebook
+    if platform == "tiktok":
+        return config.has_tiktok
+    return False
+
+
+def _legacy_missing_env(platform: str, env: dict[str, str]) -> list[str]:
+    return [
+        key
+        for key in LEGACY_REQUIRED_ENV.get(platform, [])
+        if not _is_configured(env.get(key))
+    ]
+
+
+def inspect_platform(
+    platform: str,
+    config: WorkerConfig,
+    *,
+    env: Optional[dict[str, str]] = None,
+    run_check: bool = False,
+) -> PlatformRuntime:
+    """Resolve module availability + credential configuration for one platform."""
+    module, module_error = load_platform_module(platform)
+    runtime = PlatformRuntime(platform=platform, module=module, module_error=module_error)
+
+    if module is not None:
+        try:
+            result = _env_aware_call(module.is_configured, env)
+            if isinstance(result, tuple) and len(result) == 2:
+                runtime.configured = bool(result[0])
+                runtime.missing_env = [str(item) for item in result[1]]
+            elif isinstance(result, bool):
+                runtime.configured = result
+                if not result:
+                    runtime.missing_env = [str(item) for item in getattr(module, "REQUIRED_ENV", [])]
+            else:
+                raise TypeError(f"is_configured mengembalikan {type(result).__name__}, bukan tuple/bool")
+        except Exception as exc:  # noqa: BLE001 - broken module becomes MISSING, not success
+            runtime.configured = False
+            runtime.missing_env = [str(item) for item in getattr(module, "REQUIRED_ENV", [])]
+            runtime.module_error = (
+                f"is_configured gagal: {type(exc).__name__}: {exc}"
+            )
+    else:
+        # Legacy inline fallback still needs real credentials to do anything.
+        source_env = env if env is not None else dict(os.environ)
+        runtime.configured = _legacy_platform_configured(platform, config)
+        runtime.missing_env = _legacy_missing_env(platform, source_env)
+
+    if run_check and module is not None:
+        try:
+            check_result = _env_aware_call(module.check, env)
+            if isinstance(check_result, dict):
+                runtime.check_result = check_result
+            else:
+                runtime.check_result = {
+                    "platform": platform,
+                    "ok": False,
+                    "account": "",
+                    "error": f"check() mengembalikan {type(check_result).__name__}, bukan dict",
+                }
+        except Exception as exc:  # noqa: BLE001 - doctor must report, not crash
+            runtime.check_result = {
+                "platform": platform,
+                "ok": False,
+                "account": "",
+                "error": f"check() gagal: {type(exc).__name__}: {exc}",
+            }
+
+    return runtime
+
+
+def inspect_all_platforms(
+    config: WorkerConfig,
+    *,
+    env: Optional[dict[str, str]] = None,
+    run_check: bool = False,
+) -> dict[str, PlatformRuntime]:
+    return {
+        platform: inspect_platform(platform, config, env=env, run_check=run_check)
+        for platform in PLATFORM_ORDER
+    }
+
+
+def configured_platform_names(runtimes: dict[str, PlatformRuntime]) -> list[str]:
+    return [platform for platform in PLATFORM_ORDER if runtimes[platform].configured]
+
+
+def missing_env_for_runtime(runtime: PlatformRuntime, env: dict[str, str]) -> list[str]:
+    if runtime.missing_env:
+        return runtime.missing_env
+    if runtime.module is None:
+        return _legacy_missing_env(runtime.platform, env)
+    return [str(item) for item in getattr(runtime.module, "REQUIRED_ENV", [])]
+
+
+def platform_config_report_lines(
+    runtimes: dict[str, PlatformRuntime],
+    *,
+    env: Optional[dict[str, str]] = None,
+) -> list[str]:
+    source_env = env if env is not None else dict(os.environ)
+    lines: list[str] = []
+    for platform in PLATFORM_ORDER:
+        runtime = runtimes[platform]
+        state = "CONFIGURED" if runtime.configured else "MISSING"
+        module_state = (
+            f"{PLATFORM_MODULE_NAMES[platform]}.py tersedia"
+            if runtime.module is not None
+            else (runtime.module_error or f"{PLATFORM_MODULE_NAMES[platform]}.py belum tersedia")
+        )
+        missing = missing_env_for_runtime(runtime, source_env)
+        lines.append(f"  - {platform.upper()}: {state} | {module_state}")
+        lines.append(
+            "    env missing: "
+            + (", ".join(missing) if missing else "-")
+        )
+    return lines
+
+
+def build_platform_video_payload(row: dict[str, Any], local_path: Any = "") -> dict[str, Any]:
+    """Build exactly the dict shape promised by the publisher module contract."""
+    return {
+        "id": str(row.get("id") or ""),
+        "title": str(row.get("title") or ""),
+        "hook_line": str(row.get("hook_line") or ""),
+        "caption": str(row.get("caption") or ""),
+        "storage_path": str(row.get("storage_path") or ""),
+        "youtube_title": str(row.get("youtube_title") or ""),
+        "youtube_description": str(row.get("youtube_description") or ""),
+        "youtube_hashtags": str(row.get("youtube_hashtags") or ""),
+        "tiktok_caption": str(row.get("tiktok_caption") or ""),
+        "tiktok_hashtags": str(row.get("tiktok_hashtags") or ""),
+        "fb_caption": str(row.get("fb_caption") or ""),
+        "fb_hashtags": str(row.get("fb_hashtags") or ""),
+        "script_text": str(row.get("script_text") or ""),
+        "local_path": str(local_path or ""),
+    }
+
+
+def _status_key(outcome: PublishOutcome) -> str:
+    return (outcome.status or "").strip().lower()
+
+
+def _coerce_publish_result(
+    platform: str,
+    raw: Any,
+    *,
+    require_post_id: bool = True,
+    via: str = "module",
+) -> PublishOutcome:
+    if not isinstance(raw, dict):
+        return PublishOutcome(
+            platform=platform,
+            ok=False,
+            status="error",
+            error=f"publisher mengembalikan {type(raw).__name__}, bukan dict",
+            via=via,
+        )
+
+    ok = bool(raw.get("ok"))
+    post_id = str(raw.get("post_id") or "").strip()
+    url = str(raw.get("url") or "").strip()
+    status = str(raw.get("status") or "").strip()
+    error = str(raw.get("error") or "").strip()
+
+    if ok and require_post_id and not post_id:
+        return PublishOutcome(
+            platform=platform,
+            ok=False,
+            url=url,
+            status=status or "error",
+            error=(
+                (error + " | ") if error else ""
+            )
+            + "API dilaporkan ok tetapi tidak mengembalikan post_id; TIDAK dihitung sukses.",
+            via=via,
+        )
+
+    return PublishOutcome(
+        platform=platform,
+        ok=ok,
+        post_id=post_id,
+        url=url,
+        status=status or ("published" if ok else "error"),
+        error=error,
+        via=via,
+    )
+
+
+def _publish_via_legacy(
+    platform: str,
+    mp4_path: pathlib.Path,
+    row: dict[str, Any],
+    config: WorkerConfig,
+) -> PublishOutcome:
+    """Only used when the platform module does not exist. Real API IDs required."""
+    try:
+        if platform == "youtube":
+            youtube_id = publish_youtube_short(mp4_path, row, config)
+            return _coerce_publish_result(
+                platform,
+                {
+                    "ok": True,
+                    "post_id": youtube_id,
+                    "url": f"https://youtube.com/shorts/{youtube_id}",
+                    "status": "published",
+                    "error": "",
+                },
+                via="legacy",
+            )
+        if platform == "facebook":
+            fb_id = publish_facebook_reel(mp4_path, row, config)
+            return _coerce_publish_result(
+                platform,
+                {
+                    "ok": True,
+                    "post_id": fb_id,
+                    "url": f"https://facebook.com/reel/{fb_id}",
+                    "status": "posted",
+                    "error": "",
+                },
+                via="legacy",
+            )
+        if platform == "tiktok":
+            publish_id, mode_used = publish_tiktok_video(mp4_path, row, config)
+            status = "inbox_draft" if mode_used == "INBOX_DRAFT" else "published"
+            return _coerce_publish_result(
+                platform,
+                {
+                    "ok": True,
+                    "post_id": publish_id,
+                    "url": "",
+                    "status": status,
+                    "error": "",
+                },
+                via="legacy",
+            )
+        return PublishOutcome(
+            platform=platform,
+            ok=False,
+            error=f"platform tidak dikenal: {platform}",
+            via="legacy",
+        )
+    except Exception as exc:  # noqa: BLE001 - report real failure, never fake success
+        return PublishOutcome(
+            platform=platform,
+            ok=False,
+            status="error",
+            error=f"{type(exc).__name__}: {exc}",
+            via="legacy",
+        )
+
+
+def publish_one_platform(
+    platform: str,
+    runtime: PlatformRuntime,
+    row: dict[str, Any],
+    mp4_path: pathlib.Path,
+    config: WorkerConfig,
+    *,
+    dry_run: bool = False,
+    env: Optional[dict[str, str]] = None,
+) -> PublishOutcome:
+    """Publish one row to one platform. Success always requires a real post_id."""
+    id_column = PLATFORM_ID_COLUMNS[platform]
+    existing_id = str(row.get(id_column) or "").strip()
+    if existing_id and not dry_run:
+        return PublishOutcome(
+            platform=platform,
+            ok=True,
+            post_id=existing_id,
+            status="existing",
+            via="existing",
+            skipped_existing=True,
+        )
+
+    video = build_platform_video_payload(row, mp4_path)
+
+    if runtime.module is not None:
+        try:
+            raw = _env_aware_call(
+                runtime.module.publish,
+                env,
+                video,
+                dry_run=dry_run,
+            )
+        except Exception as exc:  # noqa: BLE001 - a crashing module is a failure
+            return PublishOutcome(
+                platform=platform,
+                ok=False,
+                status="error",
+                error=f"modul crash: {type(exc).__name__}: {exc}",
+                via="module",
+            )
+        return _coerce_publish_result(
+            platform,
+            raw,
+            require_post_id=not dry_run,
+            via="module",
+        )
+
+    if not runtime.configured:
+        return PublishOutcome(
+            platform=platform,
+            ok=False,
+            status="not_configured",
+            error=(
+                "modul belum tersedia dan fallback inline tidak punya kredensial. "
+                f"Env missing: {', '.join(missing_env_for_runtime(runtime, env or dict(os.environ))) or '-'}"
+            ),
+            via="legacy",
+        )
+
+    if dry_run:
+        return PublishOutcome(
+            platform=platform,
+            ok=True,
+            status="dry_run",
+            error="",
+            via="legacy",
+        )
+
+    return _publish_via_legacy(platform, mp4_path, row, config)
+
+
+def publish_row_to_platforms(
+    row: dict[str, Any],
+    mp4_path: pathlib.Path,
+    runtimes: dict[str, PlatformRuntime],
+    config: WorkerConfig,
+    *,
+    platforms: Optional[list[str]] = None,
+    dry_run: bool = False,
+    env: Optional[dict[str, str]] = None,
+) -> list[PublishOutcome]:
+    selected = platforms if platforms is not None else configured_platform_names(runtimes)
+    outcomes: list[PublishOutcome] = []
+    for platform in PLATFORM_ORDER:
+        if platform not in selected:
+            continue
+        runtime = runtimes.get(platform)
+        if runtime is None:
+            runtime = inspect_platform(platform, config, env=env)
+        outcomes.append(
+            publish_one_platform(
+                platform,
+                runtime,
+                row,
+                mp4_path,
+                config,
+                dry_run=dry_run,
+                env=env,
+            )
+        )
+    return outcomes
+
+
+def summarize_publish_outcomes(
+    outcomes: list[PublishOutcome],
+    *,
+    dry_run: bool = False,
+) -> PublishSummary:
+    """Map per-platform results to a DB patch + an honest queue status.
+
+    - No post_id anywhere -> no status change (row remains scheduled for retry).
+    - Some platforms ok, some failed -> `partial` (storage kept for retry).
+    - All enabled platforms ok -> `published`, `draft_inbox` (TikTok inbox), or
+      `processing` (TikTok accepted but not yet public).
+    """
+    successes = [
+        o for o in outcomes if o.ok and (bool(o.post_id) or dry_run)
+    ]
+    failures = [
+        o for o in outcomes if not (o.ok and (bool(o.post_id) or dry_run))
+    ]
+
+    patch: dict[str, Any] = {}
+    for outcome in successes:
+        column = PLATFORM_ID_COLUMNS.get(outcome.platform)
+        if column and outcome.post_id:
+            patch[column] = outcome.post_id
+
+    tiktok_outcome = next((o for o in outcomes if o.platform == "tiktok"), None)
+    tiktok_draft = bool(
+        tiktok_outcome
+        and tiktok_outcome.ok
+        and tiktok_outcome.post_id
+        and _status_key(tiktok_outcome) in TIKTOK_DRAFT_MODULE_STATUSES
+    )
+    tiktok_processing = bool(
+        tiktok_outcome
+        and tiktok_outcome.ok
+        and tiktok_outcome.post_id
+        and _status_key(tiktok_outcome) in TIKTOK_PROCESSING_MODULE_STATUSES
+    )
+
+    row_status: Optional[str] = None
+    if not dry_run and successes:
+        if failures:
+            row_status = DB_STATUS_PARTIAL
+        elif tiktok_draft:
+            row_status = DB_STATUS_DRAFT_INBOX
+        elif tiktok_processing:
+            row_status = DB_STATUS_PROCESSING
+        else:
+            row_status = DB_STATUS_PUBLISHED
+
+    errors = [
+        f"{outcome.platform}: {outcome.error or 'tidak ada post_id dari API'}"
+        for outcome in failures
+    ]
+    return PublishSummary(
+        outcomes=outcomes,
+        patch=patch,
+        row_status=row_status,
+        errors=errors,
+        succeeded_platforms=[o.platform for o in successes],
+        failed_platforms=[o.platform for o in failures],
+        tiktok_draft=tiktok_draft,
+        tiktok_processing=tiktok_processing,
+    )
+
+
+def is_terminal_success_status(status: Optional[str]) -> bool:
+    return status in (DB_STATUS_PUBLISHED, DB_STATUS_DRAFT_INBOX, DB_STATUS_PROCESSING)
+
+
+def format_publish_outcome_table(outcomes: list[PublishOutcome]) -> str:
+    if not outcomes:
+        return "  (tidak ada platform yang dipanggil)"
+
+    header = f"  {'PLATFORM':<10} {'OK':<6} {'POST_ID / URL':<44} ERROR"
+    lines = [header, "  " + "-" * (len(header) - 2)]
+    for outcome in outcomes:
+        target = outcome.post_id or "-"
+        if outcome.url:
+            target = f"{target} {outcome.url}".strip()
+        if len(target) > 43:
+            target = target[:40] + "..."
+        ok_label = "YES" if outcome.ok else "NO"
+        if outcome.skipped_existing:
+            ok_label = "SKIP"
+        error = outcome.error or "-"
+        lines.append(f"  {outcome.platform:<10} {ok_label:<6} {target:<44} {error}")
+    return "\n".join(lines)
+
+
+
 def normalize_storage_object_key(storage_path: str) -> str:
     """Normalize `storage_path` into the relative object key inside `videos-queue` bucket.
 
@@ -208,7 +849,7 @@ def compute_tiktok_chunks(file_size: int) -> tuple[int, int]:
 
 VIDEOS_QUEUE_SELECT_COLS = (
     "id,title,hook_line,caption,storage_path,status,scheduled_for,"
-    "tiktok_id,youtube_id,fb_id,created_at,"
+    "tiktok_id,youtube_id,fb_id,created_at,script_text,"
     "tiktok_caption,tiktok_hashtags,youtube_title,youtube_description,youtube_hashtags,"
     "fb_caption,fb_hashtags"
 )
@@ -327,14 +968,14 @@ class SupabaseRestClient:
             headers.update(extra)
         return headers
 
-    def fetch_due_scheduled_videos(self, now_iso: str) -> list[dict[str, Any]]:
+    def fetch_due_scheduled_videos(self, now_iso: str, limit: int = 20) -> list[dict[str, Any]]:
         url = f"{self.base_url}/rest/v1/videos_queue"
         params = {
             "select": VIDEOS_QUEUE_SELECT_COLS,
             "status": "eq.scheduled",
             "scheduled_for": f"lte.{now_iso}",
             "order": "scheduled_for.asc",
-            "limit": "20",
+            "limit": str(max(1, int(limit))),
         }
         resp = self._http.get(url, headers=self._headers(), params=params)
         if resp.status_code == 400:
@@ -343,6 +984,23 @@ class SupabaseRestClient:
         resp.raise_for_status()
         data = resp.json()
         return data if isinstance(data, list) else []
+
+    def fetch_video_by_id(self, video_id: str) -> Optional[dict[str, Any]]:
+        url = f"{self.base_url}/rest/v1/videos_queue"
+        params = {
+            "select": VIDEOS_QUEUE_SELECT_COLS,
+            "id": f"eq.{video_id}",
+            "limit": "1",
+        }
+        resp = self._http.get(url, headers=self._headers(), params=params)
+        if resp.status_code == 400:
+            params["select"] = "*"
+            resp = self._http.get(url, headers=self._headers(), params=params)
+        resp.raise_for_status()
+        data = resp.json()
+        if isinstance(data, list) and data:
+            return data[0]
+        return None
 
     def fetch_all_videos(self, limit: int = 200) -> list[dict[str, Any]]:
         url = f"{self.base_url}/rest/v1/videos_queue"
@@ -703,15 +1361,153 @@ def publish_tiktok_video(
     return publish_id, mode
 
 
+def _telegram_outcome_lines(outcomes: list[PublishOutcome]) -> list[str]:
+    lines: list[str] = []
+    for outcome in outcomes:
+        if not (outcome.ok and outcome.post_id):
+            lines.append(
+                f"❌ {outcome.platform}: "
+                f"<code>{escape_html(outcome.error or 'gagal tanpa post_id')}</code>"
+            )
+            continue
+
+        if outcome.skipped_existing:
+            lines.append(
+                f"↩️ {outcome.platform}: sudah punya ID "
+                f"<code>{escape_html(outcome.post_id)}</code> (tidak diupload ulang)"
+            )
+        elif outcome.platform == "youtube":
+            lines.append(
+                f"▶️ YouTube Shorts: "
+                f"https://youtube.com/shorts/{escape_html(outcome.post_id)}"
+            )
+        elif outcome.platform == "facebook":
+            url = outcome.url or f"https://facebook.com/reel/{outcome.post_id}"
+            lines.append(f"📘 Facebook Reels: {escape_html(url)}")
+        elif outcome.platform == "tiktok":
+            status_key = _status_key(outcome)
+            if status_key in TIKTOK_DRAFT_MODULE_STATUSES:
+                lines.append(
+                    "🎵 TikTok INBOX DRAFT terkirim (belum tayang publik).\n"
+                    f"ID: <code>{escape_html(outcome.post_id)}</code>\n"
+                    "👉 Buka aplikasi TikTok -> Kotak Masuk -> tap Post."
+                )
+            elif status_key in TIKTOK_PROCESSING_MODULE_STATUSES:
+                lines.append(
+                    "🎵 TikTok upload diterima, status belum final "
+                    f"(<code>{escape_html(status_key)}</code>).\n"
+                    f"ID: <code>{escape_html(outcome.post_id)}</code>"
+                )
+            else:
+                lines.append(
+                    f"🎵 TikTok Public Post: <code>{escape_html(outcome.post_id)}</code>"
+                )
+        else:
+            lines.append(
+                f"• {escape_html(outcome.platform)}: "
+                f"<code>{escape_html(outcome.post_id)}</code>"
+            )
+    return lines
+
+
+def _fatal_missing_platforms(
+    due_count: int,
+    runtimes: dict[str, PlatformRuntime],
+    env: dict[str, str],
+) -> None:
+    """Print a loud, actionable error and make GitHub Actions red (exit 2)."""
+    lines = [
+        "",
+        "=" * 78,
+        f"[Publisher] FATAL: {due_count} video jatuh tempo, tetapi 0 platform terkonfigurasi.",
+        "Tidak ada satu pun video yang dipublikasikan. Status antrean TIDAK diubah.",
+        "Missing env per platform:",
+        *platform_config_report_lines(runtimes, env=env),
+        "Isi GitHub Secrets (Actions) atau .env.local (lokal), lalu cek:",
+        "  python cloud-workers/platform_doctor.py",
+        "  python cloud-workers/publish_now.py --check",
+        "=" * 78,
+        "",
+    ]
+    print("\n".join(lines))
+    telegram_lines = [
+        "<b>⛔ Cloud Publisher BERHENTI</b>",
+        f"{due_count} video jatuh tempo, tetapi belum ada platform yang terkonfigurasi.",
+        "Tidak ada video yang diposting dan queue tidak diubah.",
+        "",
+        "<b>Env yang belum diisi:</b>",
+    ]
+    for platform in PLATFORM_ORDER:
+        runtime = runtimes[platform]
+        missing = missing_env_for_runtime(runtime, env)
+        telegram_lines.append(
+            f"• {platform}: "
+            + (f"<code>{escape_html(', '.join(missing))}</code>" if missing else "-")
+        )
+        if runtime.module is None:
+            telegram_lines.append(
+                f"  modul: <code>{escape_html(runtime.module_error)}</code>"
+            )
+    send_telegram("\n".join(telegram_lines))
+    sys.exit(2)
+
+
+def persist_video_patch(
+    client: SupabaseRestClient,
+    video_id: str,
+    patch: dict[str, Any],
+    *,
+    attempts: int = 3,
+) -> bool:
+    """Retry a real DB write. A published video must never silently stay scheduled."""
+    last_error: Optional[Exception] = None
+    for attempt in range(1, attempts + 1):
+        try:
+            client.update_video_queue(video_id, patch)
+            return True
+        except Exception as exc:  # noqa: BLE001 - retry transient Supabase failures
+            last_error = exc
+            print(
+                f"[Publisher] Gagal simpan status ke Supabase "
+                f"(percobaan {attempt}/{attempts}): {exc}"
+            )
+            if attempt < attempts:
+                import time
+
+                time.sleep(2 * attempt)
+    print(
+        f"[Publisher] FATAL: hasil publish untuk {video_id} TIDAK tersimpan di DB "
+        f"({last_error}). Risiko duplikat jika cron berikutnya mengulang."
+    )
+    send_telegram(
+        "<b>🚨 DB UPDATE GAGAL SETELAH PUBLISH</b>\n"
+        f"Video ID: <code>{escape_html(video_id)}</code>\n"
+        f"Patch: <code>{escape_html(str(patch)[:600])}</code>\n"
+        f"Error: <code>{escape_html(str(last_error)[:300])}</code>\n"
+        "Jangan jalankan ulang sebelum baris ini dicek manual (risiko duplikat)."
+    )
+    return False
+
+
 def process_scheduled_queue(
     client: Optional[SupabaseRestClient],
     config: WorkerConfig,
     *,
     dry_run: bool = False,
-) -> int:
-    """Part A: Process due scheduled videos, publish to 3 platforms, and clean Storage."""
+    limit: int = 20,
+) -> QueueProcessResult:
+    """Part A: publish due scheduled videos via the real platform modules.
+
+    Honest failure rules:
+    - No configured platform + due rows -> loud ERROR + exit 2 (Actions red).
+    - A platform is only counted successful when the API returns a post_id.
+    - Failed platforms never mark the row `published`; partial success -> `partial`.
+    - TikTok `inbox_draft` is stored as `draft_inbox`, never `published`.
+    """
+    result = QueueProcessResult()
     now_utc = dt.datetime.now(dt.timezone.utc)
     now_iso = now_utc.isoformat()
+    env = dict(os.environ)
 
     if dry_run:
         demo_storage = "videos-queue/underpass-ghibli-9x16.mp4"
@@ -740,6 +1536,7 @@ def process_scheduled_queue(
         )
         fb_desc_demo = resolve_facebook_reel_description(demo_row)
         tt_cap_demo = resolve_tiktok_publish_caption(demo_row)
+        runtimes = inspect_all_platforms(config, env=env)
         print(f"[Publisher][DRY-RUN] Querying videos_queue <= {now_iso} (3-algorithm columns selected)")
         print(f"[Publisher][DRY-RUN] Storage key normalized: '{demo_storage}' -> '{norm_key}'")
         print(
@@ -758,159 +1555,207 @@ def process_scheduled_queue(
             f"[Publisher][DRY-RUN] Post-publish auto-cleanup DELETE "
             f"/storage/v1/object/{STORAGE_BUCKET}/{norm_key} verified."
         )
+        print("[Publisher][DRY-RUN] Status modul platform (tanpa panggilan API):")
+        print("\n".join(platform_config_report_lines(runtimes, env=env)))
         send_telegram(
             "<b>[DRY-RUN] Cloud Publisher Ready!</b>\n"
             "Video terjadwal siap dipublish ke YouTube Shorts, FB Reels & TikTok.",
             dry_run=True,
         )
-        return 0
+        return result
 
     if not client or not config.has_supabase:
-        print("[Publisher] Dilewati: SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY belum dikonfigurasi.")
-        return 0
+        print(
+            "\n".join(
+                [
+                    "",
+                    "=" * 78,
+                    "[Publisher] FATAL: SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY belum dikonfigurasi.",
+                    "Worker tidak bisa membaca antrean. Tidak ada klaim publish.",
+                    "=" * 78,
+                    "",
+                ]
+            )
+        )
+        send_telegram(
+            "<b>⛔ Cloud Publisher BERHENTI</b>\n"
+            "SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY belum dikonfigurasi."
+        )
+        sys.exit(2)
 
-    enabled = config.enabled_platforms()
-    if not enabled:
-        print("[Publisher] Belum ada kredensial platform (YOUTUBE_*, FB_*, TIKTOK_*) yang aktif.")
-        return 0
+    try:
+        due_rows = client.fetch_due_scheduled_videos(now_iso, limit=limit)
+    except Exception as exc:  # noqa: BLE001 - Supabase outage must be visible
+        print(f"[Publisher] FATAL: gagal membaca videos_queue dari Supabase: {exc}")
+        send_telegram(
+            "<b>⛔ Cloud Publisher BERHENTI</b>\n"
+            f"Gagal membaca <code>videos_queue</code>: "
+            f"<code>{escape_html(str(exc)[:300])}</code>"
+        )
+        sys.exit(2)
 
-    due_rows = client.fetch_due_scheduled_videos(now_iso)
+    runtimes = inspect_all_platforms(config, env=env)
+    enabled = configured_platform_names(runtimes)
+
     if not due_rows:
         print(f"[Publisher] Tidak ada antrean video jatuh tempo pada {now_iso}.")
-        return 0
+        if not enabled:
+            print(
+                "[Publisher] Peringatan: belum ada platform terkonfigurasi, "
+                "tetapi tidak ada video due sehingga worker tidak gagal."
+            )
+        return result
 
-    print(f"[Publisher] Menemukan {len(due_rows)} video terjadwal siap tayang! Platforms={enabled}")
-    published_count = 0
+    result.due = len(due_rows)
+
+    if not enabled:
+        _fatal_missing_platforms(len(due_rows), runtimes, env)
+
+    print(
+        f"[Publisher] Menemukan {len(due_rows)} video terjadwal siap tayang! "
+        f"Platforms={enabled}"
+    )
+    print("\n".join(platform_config_report_lines(runtimes, env=env)))
 
     for row in due_rows:
         video_id = str(row.get("id") or "")
         title = str(row.get("title") or "Untitled Short")
-        caption = str(row.get("caption") or "")
         storage_path = str(row.get("storage_path") or "")
 
         if not video_id or not storage_path:
-            print(f"[Publisher] Baris antrean tidak lengkap (id={video_id}), dilewati.")
+            result.failed += 1
+            message = (
+                f"Baris antrean tidak lengkap: id={video_id or '(kosong)'}, "
+                f"storage_path={storage_path or '(kosong)'}"
+            )
+            print(f"[Publisher] ERROR: {message}")
+            send_telegram(
+                "<b>⚠️ Cloud Publisher: Baris Antrean Rusak</b>\n"
+                f"<code>{escape_html(message)}</code>\n"
+                "Baris tidak diubah; perbaiki data di videos_queue."
+            )
             continue
 
-        yt_id = str(row.get("youtube_id") or "").strip() or None
-        fb_id = str(row.get("fb_id") or "").strip() or None
-        tt_id = str(row.get("tiktok_id") or "").strip() or None
-        tt_mode_used: Optional[str] = None
-        errors: list[str] = []
-
         with tempfile.TemporaryDirectory(prefix="medsos_pub_") as tmp_dir:
-            local_mp4 = pathlib.Path(tmp_dir) / f"{video_id}.mp4"
+            suffix = pathlib.PurePosixPath(normalize_storage_object_key(storage_path)).suffix or ".mp4"
+            local_mp4 = pathlib.Path(tmp_dir) / f"{video_id}{suffix}"
             try:
                 size_bytes = client.download_mp4(storage_path, local_mp4)
                 size_mb = round(size_bytes / (1024 * 1024), 2)
                 print(f"[Publisher] Downloaded '{title}' ({size_mb} MB) dari Supabase Storage.")
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - keep row scheduled for retry
+                result.failed += 1
                 err_msg = f"Gagal unduh MP4 '{title}' ({storage_path}): {exc}"
                 print(f"[Publisher] ERROR: {err_msg}")
                 send_telegram(
                     f"<b>⚠️ Cloud Publisher Gagal Unduh MP4</b>\n"
                     f"Judul: <b>{escape_html(title)}</b>\n"
-                    f"Error: <code>{escape_html(str(exc)[:240])}</code>"
+                    f"Error: <code>{escape_html(str(exc)[:300])}</code>\n"
+                    "Status baris tidak diubah (tetap scheduled untuk retry)."
                 )
                 continue
 
-            # 1. YouTube Shorts
-            if "youtube" in enabled and not yt_id:
-                try:
-                    yt_id = publish_youtube_short(local_mp4, row, config)
-                    print(f"[Publisher][YouTube] Sukses upload Short: https://youtube.com/shorts/{yt_id}")
-                except Exception as exc:
-                    errors.append(f"YouTube: {exc}")
-                    print(f"[Publisher][YouTube] ERROR: {exc}")
-
-            # 2. Facebook Page Reels
-            if "facebook" in enabled and not fb_id:
-                try:
-                    fb_id = publish_facebook_reel(local_mp4, row, config)
-                    print(f"[Publisher][Facebook] Sukses publish Reel: https://facebook.com/reel/{fb_id}")
-                except Exception as exc:
-                    errors.append(f"Facebook: {exc}")
-                    print(f"[Publisher][Facebook] ERROR: {exc}")
-
-            # 3. TikTok Content Posting API (INBOX_DRAFT or DIRECT_PUBLIC)
-            if "tiktok" in enabled and not tt_id:
-                try:
-                    tt_id, tt_mode_used = publish_tiktok_video(local_mp4, row, config)
-                    print(f"[Publisher][TikTok] Sukses ({tt_mode_used}): publish_id={tt_id}")
-                except Exception as exc:
-                    errors.append(f"TikTok: {exc}")
-                    print(f"[Publisher][TikTok] ERROR: {exc}")
-
-        patch_payload: dict[str, Any] = {}
-        if yt_id:
-            patch_payload["youtube_id"] = yt_id
-        if fb_id:
-            patch_payload["fb_id"] = fb_id
-        if tt_id:
-            patch_payload["tiktok_id"] = tt_id
-
-        if errors:
-            # Partial success: persist succeeded IDs so next 2h cron only retries failed platforms!
-            if patch_payload:
-                client.update_video_queue(video_id, patch_payload)
-            send_telegram(
-                f"<b>⚠️ Cloud Publisher Sebagian Tertunda</b>\n"
-                f"🎬 <b>{escape_html(title)}</b>\n"
-                f"Masalah: <code>{escape_html('; '.join(errors)[:350])}</code>\n"
-                f"File MP4 dipertahankan di antrean untuk retry otomatis siklus berikutnya."
+            outcomes = publish_row_to_platforms(
+                row,
+                local_mp4,
+                runtimes,
+                config,
+                platforms=enabled,
+                dry_run=False,
+                env=env,
             )
-            continue
+            summary = summarize_publish_outcomes(outcomes, dry_run=False)
 
-        # All enabled platforms succeeded -> update status & auto-delete Storage MP4!
-        only_inbox_draft = (
-            enabled == ["tiktok"] and (tt_mode_used or config.tiktok_post_mode) == "INBOX_DRAFT"
-        )
-        final_status = "draft_inbox" if only_inbox_draft else "published"
-        patch_payload["status"] = final_status
-        patch_payload["storage_path"] = ""
-        client.update_video_queue(video_id, patch_payload)
+            print(f"[Publisher] Hasil '{title}' ({video_id}):")
+            print(format_publish_outcome_table(outcomes))
+            print(
+                f"[Publisher] Selesai: {len(summary.succeeded_platforms)} sukses, "
+                f"{len(summary.failed_platforms)} gagal -> status={summary.row_status or '(tetap scheduled)'}"
+            )
 
-        cleaned = client.delete_mp4(storage_path)
-        published_count += 1
-
-        lines = [
-            "<b>🚀 Cloud Publisher Sukses Tayang!</b>",
-            f"🎬 <b>{escape_html(title)}</b>",
-            "",
-        ]
-        if yt_id:
-            lines.append(f"▶️ YouTube Shorts: https://youtube.com/shorts/{escape_html(yt_id)}")
-        if fb_id:
-            lines.append(f"📘 Facebook Reels: https://facebook.com/reel/{escape_html(fb_id)}")
-        if tt_id:
-            if (tt_mode_used or config.tiktok_post_mode) == "INBOX_DRAFT":
-                lines.append(
-                    f"🎵 TikTok Inbox Draft terkirim! (ID: <code>{escape_html(tt_id)}</code>)\n"
-                    "👉 Buka aplikasi TikTok di HP -> Kotak Masuk (System Notifications) -> Tap Post!"
+            if not summary.any_ok:
+                result.failed += 1
+                send_telegram(
+                    f"<b>⚠️ Cloud Publisher GAGAL TOTAL</b>\n"
+                    f"🎬 <b>{escape_html(title)}</b>\n"
+                    + "\n".join(_telegram_outcome_lines(outcomes))
+                    + "\n\nStatus baris tidak diubah (tetap scheduled untuk retry)."
                 )
-                tt_copy_caption = resolve_tiktok_publish_caption(row)
-                if tt_copy_caption:
+                continue
+
+            status_patch: dict[str, Any] = dict(summary.patch)
+            if summary.row_status:
+                status_patch["status"] = summary.row_status
+
+            persisted = persist_video_patch(client, video_id, status_patch)
+            if not persisted:
+                result.failed += 1
+                continue
+
+            if is_terminal_success_status(summary.row_status):
+                cleaned = client.delete_mp4(storage_path)
+                if cleaned:
+                    # Second patch only after IDs/status are safely stored.
+                    persist_video_patch(client, video_id, {"storage_path": ""})
+
+                if summary.row_status == DB_STATUS_PUBLISHED:
+                    result.published += 1
+                    header = "<b>🚀 Cloud Publisher Sukses Tayang!</b>"
+                elif summary.row_status == DB_STATUS_DRAFT_INBOX:
+                    result.draft += 1
+                    header = "<b>📥 TikTok Inbox Draft Terkirim (belum publik)</b>"
+                else:
+                    result.processing += 1
+                    header = "<b>⏳ Cloud Publisher: Upload Diterima, Status Belum Final</b>"
+
+                lines = [
+                    header,
+                    f"🎬 <b>{escape_html(title)}</b>",
+                    "",
+                    *_telegram_outcome_lines(outcomes),
+                    "",
+                ]
+                if summary.row_status == DB_STATUS_DRAFT_INBOX:
                     lines.append(
-                        f"\n📋 <b>Caption TikTok siap copy:</b>\n<code>{escape_html(tt_copy_caption[:600])}</code>"
+                        "ℹ️ TikTok masih DRAFT di inbox. Tekan Post di aplikasi TikTok "
+                        "agar tayang publik. Row disimpan sebagai <code>draft_inbox</code>, "
+                        "bukan <code>published</code>."
                     )
+                    tt_copy_caption = resolve_tiktok_publish_caption(row)
+                    if tt_copy_caption:
+                        lines.append(
+                            f"\n📋 <b>Caption TikTok siap copy:</b>\n"
+                            f"<code>{escape_html(tt_copy_caption[:600])}</code>"
+                        )
+                lines.append(
+                    "🧹 Storage: file MP4 mentah dihapus (hemat kuota)."
+                    if cleaned
+                    else "ℹ️ Storage: file MP4 gagal dihapus, cek manual."
+                )
+                send_telegram("\n".join(lines))
             else:
-                lines.append(f"🎵 TikTok Public Post Live! (ID: <code>{escape_html(tt_id)}</code>)")
+                # Partial: at least one real post_id, but not all enabled platforms.
+                result.partial += 1
+                send_telegram(
+                    f"<b>⚠️ Cloud Publisher Sebagian Sukses (status=partial)</b>\n"
+                    f"🎬 <b>{escape_html(title)}</b>\n"
+                    + "\n".join(_telegram_outcome_lines(outcomes))
+                    + "\n\nMP4 dipertahankan di Storage untuk retry platform yang gagal."
+                )
 
-        lines.append("")
-        lines.append(
-            "🧹 Storage Supabase 1GB: File MP4 mentah otomatis dihapus ( hemat kuota )."
-            if cleaned
-            else "ℹ️ Storage Supabase: File MP4 selesai diproses."
-        )
-        send_telegram("\n".join(lines))
-
-    if published_count > 0:
+    if (result.published + result.draft + result.processing + result.partial) > 0:
         client.touch_agent_heartbeat(
             "chief",
-            f"Cloud Publisher baru saja menayangkan {published_count} video terjadwal otomatis",
+            (
+                "Cloud Publisher: "
+                f"{result.published} published, {result.draft} TikTok draft, "
+                f"{result.processing} processing, {result.partial} partial, "
+                f"{result.failed} gagal"
+            ),
         )
 
-    return published_count
+    return result
+
 
 
 # ============================================================================
@@ -1346,6 +2191,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
     load_dotenv_fallback()
     config = WorkerConfig.from_env()
+    runtimes = inspect_all_platforms(config)
 
     mode_banner = "DRY-RUN SIMULATION" if args.dry_run else "LIVE CLOUD EXECUTION"
     print(f"=== MAHI 3-MEDSOS CLOUD ENGINE ({mode_banner}) ===")
@@ -1354,15 +2200,24 @@ def main(argv: Optional[list[str]] = None) -> int:
         f"YouTube={config.has_youtube} | Facebook={config.has_facebook} | "
         f"TikTok={config.has_tiktok} (mode={config.tiktok_post_mode})"
     )
+    print("[Platforms] Modul publisher:")
+    print("\n".join(platform_config_report_lines(runtimes)))
 
     client: Optional[SupabaseRestClient] = None
     if config.has_supabase and not args.dry_run:
         client = SupabaseRestClient(config.supabase_url, config.supabase_service_key)
 
+    publish_result: Optional[QueueProcessResult] = None
     try:
         if not args.metrics_only:
-            published = process_scheduled_queue(client, config, dry_run=args.dry_run)
-            print(f"[Summary] Part A Scheduled Publisher selesai (published={published}).")
+            publish_result = process_scheduled_queue(client, config, dry_run=args.dry_run)
+            print(
+                "[Summary] Part A Scheduled Publisher selesai "
+                f"(due={publish_result.due}, published={publish_result.published}, "
+                f"tiktok_draft={publish_result.draft}, "
+                f"processing={publish_result.processing}, "
+                f"partial={publish_result.partial}, failed={publish_result.failed})."
+            )
 
         if not args.publish_only:
             synced = sync_all_metrics(client, config, dry_run=args.dry_run)
@@ -1370,6 +2225,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     finally:
         if client is not None:
             client.close()
+
+    if publish_result is not None and publish_result.had_failures:
+        print(
+            "=== SELESAI DENGAN KEGAGALAN: ada video yang gagal/partial. "
+            "Cek stdout + Telegram di atas. ==="
+        )
+        return 1
 
     print("=== SELESAI DENGAN BERSIH ===")
     return 0
