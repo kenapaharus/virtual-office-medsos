@@ -50,6 +50,7 @@ from publish_and_sync import (  # noqa: E402
     inspect_all_platforms,
     is_terminal_success_status,
     load_dotenv_fallback,
+    load_system_settings_into_env,
     normalize_storage_object_key,
     persist_video_patch,
     platform_config_report_lines,
@@ -280,6 +281,7 @@ def _process_row(
 def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
     load_dotenv_fallback()
+    load_system_settings_into_env()
     env = dict(os.environ)
     config = WorkerConfig.from_env()
     runtimes = inspect_all_platforms(config, env=env)

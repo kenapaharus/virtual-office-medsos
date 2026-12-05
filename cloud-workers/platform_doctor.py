@@ -32,6 +32,7 @@ from publish_and_sync import (  # noqa: E402
     WorkerConfig,
     inspect_all_platforms,
     load_dotenv_fallback,
+    load_system_settings_into_env,
     missing_env_for_runtime,
     redact_sensitive_text,
 )
@@ -76,6 +77,7 @@ def _print_runtime(runtime: PlatformRuntime, env: dict[str, str]) -> bool:
 def main(argv: list[str] | None = None) -> int:
     del argv  # doctor takes no arguments
     load_dotenv_fallback()
+    load_system_settings_into_env()
     env = dict(os.environ)
     config = WorkerConfig.from_env()
 

@@ -28,6 +28,7 @@ import argparse
 import dataclasses
 import datetime as dt
 import importlib.util
+import json
 import math
 import os
 import pathlib
@@ -35,6 +36,7 @@ import re
 import sys
 import tempfile
 import urllib.parse
+import urllib.request
 from typing import Any, Optional
 
 import httpx
@@ -132,6 +134,67 @@ def _is_configured(val: Optional[str]) -> bool:
         return False
     lowered = cleaned.lower()
     return not any(tok in lowered for tok in PLACEHOLDER_TOKENS)
+
+
+PLATFORM_SETTINGS_PREFIXES = ("YOUTUBE_", "FB_", "TIKTOK_")
+
+
+def load_system_settings_into_env(timeout: float = 20.0) -> list[str]:
+    """Merge platform credentials stored in Supabase `system_settings` into env.
+
+    This lets the 24/7 GitHub Actions worker pick up tokens that Mahi pasted
+    from a phone/browser, without needing the laptop online or rotating GitHub
+    secrets. Real process environment always wins; only empty keys are filled.
+    """
+    base = (
+        os.getenv("SUPABASE_URL")
+        or os.getenv("NEXT_PUBLIC_SUPABASE_URL")
+        or ""
+    ).rstrip("/")
+    key = (os.getenv("SUPABASE_SERVICE_ROLE_KEY") or "").strip()
+    if not base or not _is_configured(key):
+        return []
+
+    url = f"{base}/rest/v1/system_settings?select=key,value"
+    request = urllib.request.Request(
+        url,
+        headers={
+            "apikey": key,
+            "Authorization": f"Bearer {key}",
+            "Accept": "application/json",
+            "User-Agent": "node/20",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            rows = json.loads(response.read().decode("utf-8"))
+    except Exception as exc:  # noqa: BLE001 - missing settings must not crash publish
+        print(f"[Settings] Gagal membaca system_settings: {exc}")
+        return []
+
+    loaded: list[str] = []
+    if not isinstance(rows, list):
+        return loaded
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("key") or "").strip()
+        value = str(row.get("value") or "").strip()
+        if not name or not value:
+            continue
+        if not name.upper().startswith(PLATFORM_SETTINGS_PREFIXES):
+            continue
+        if _is_configured(os.getenv(name)):
+            continue
+        os.environ[name] = value
+        loaded.append(name)
+
+    if loaded:
+        print(
+            "[Settings] Kredensial platform dimuat dari Supabase system_settings: "
+            + ", ".join(loaded)
+        )
+    return loaded
 
 
 SECRET_ENV_KEY_MARKERS = ("TOKEN", "SECRET", "KEY", "PASSWORD", "PASSWD", "CREDENTIAL")
@@ -2190,6 +2253,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 def main(argv: Optional[list[str]] = None) -> int:
     args = parse_args(argv)
     load_dotenv_fallback()
+    load_system_settings_into_env()
     config = WorkerConfig.from_env()
     runtimes = inspect_all_platforms(config)
 
